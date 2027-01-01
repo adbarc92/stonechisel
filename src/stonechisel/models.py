@@ -10,7 +10,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class TrustState(StrEnum):
@@ -83,6 +83,30 @@ class OKFMetadata(BaseModel):
     mandatory_for: list[str] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
     derivation_depth: int = 0
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def _coerce_id(cls, value: Any) -> Any:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return str(value)
+        return value
+
+    @field_validator("verified", "stale_after", mode="before")
+    @classmethod
+    def _coerce_iso_date(cls, value: Any) -> Any:
+        if isinstance(value, datetime):
+            return value.date().isoformat()
+        if isinstance(value, date):
+            return value.isoformat()
+        return value
+
+    @field_validator("sources", "mandatory_for", "tags", mode="before")
+    @classmethod
+    def _coerce_str_list(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return [stripped] if stripped else []
+        return value
 
 
 class KnowledgeObject(BaseModel):
@@ -385,3 +409,102 @@ class VerificationReport(BaseModel):
     violated_policies: list[str] = Field(default_factory=list)
     evidence: dict[str, Any] = Field(default_factory=dict)
     evidence_sha256: str = ""
+
+
+class LeanCheckResult(BaseModel):
+    """Result of optional cross-verification via the Lean 4 `pcc-check` binary."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    available: bool = False
+    binary_path: str | None = None
+    verified: bool = False
+    gain_verdict: Literal["admit", "reject", "error"] | None = None
+    harm_verdict: Literal["admit", "reject", "error"] | None = None
+    detail: str = ""
+
+
+class OnboardSourceKind(StrEnum):
+    AUTO = "auto"
+    YOURCONTEXT = "yourcontext"
+    OBSIDIAN = "obsidian"
+    GIT_MARKDOWN = "git-markdown"
+    AI_EXPORT = "ai-export"
+
+
+class OnboardAction(StrEnum):
+    IMPORT_PAGE = "import-page"
+    IMPORT_DECISION = "import-decision"
+    IMPORT_POLICY = "import-policy"
+    COPY_EVIDENCE = "copy-evidence"
+    QUARANTINE_PROPOSAL = "quarantine-proposal"
+    SKIP = "skip"
+
+
+class OnboardItemPlan(BaseModel):
+    """One planned non-destructive migration item produced by `plan_onboard()`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_relpath: str
+    target_relpath: str | None = None
+    action: OnboardAction
+    compartment: Compartment
+    trust: TrustState
+    published: bool = False
+    asi06_signals: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    size_bytes: int = 0
+
+
+class OnboardPlan(BaseModel):
+    """Read-only preview plan for onboarding an existing context store."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_root: str
+    detected_kind: Literal["yourcontext", "obsidian", "git-markdown", "ai-export"]
+    recommended_mode: Literal["in-place", "sovereign-copy"]
+    advisory: str = ""
+    source_mutated: bool = False
+    items: list[OnboardItemPlan] = Field(default_factory=list)
+    compartment_counts: dict[str, int] = Field(default_factory=dict)
+    asi06_quarantined: int = 0
+    skipped_count: int = 0
+    warnings: list[str] = Field(default_factory=list)
+
+
+class OnboardResult(BaseModel):
+    """Result of dry-run or applied onboarding / ingestion."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_root: str
+    dest_root: str
+    detected_kind: Literal["yourcontext", "obsidian", "git-markdown", "ai-export"]
+    dry_run: bool
+    source_mutated: bool = False
+    written_files: list[str] = Field(default_factory=list)
+    quarantined_proposals: list[str] = Field(default_factory=list)
+    skipped_count: int = 0
+    warnings: list[str] = Field(default_factory=list)
+
+
+class StoreStatusReport(BaseModel):
+    """Read-only summary of store health, compartments, proposals, mounts, and QID ledger."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    root: str
+    in_place: bool
+    turn0_broadcast: str = "disabled_silent"
+    qid_threshold: float = 4.0
+    total_docs: int = 0
+    compartment_counts: dict[str, int] = Field(default_factory=dict)
+    pending_proposals: int = 0
+    mounted_packs: list[str] = Field(default_factory=list)
+    qid_ledger_entries: int = 0
+    qid_ledger_score: float = 0.0
+    qid_ledger_ok: bool = True
+    lean_pcc_available: bool = False
+    lean_pcc_path: str | None = None

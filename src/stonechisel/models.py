@@ -1,0 +1,387 @@
+"""Canonical shared data models and contracts for Stone Chisel.
+
+Owned by the orchestrator (shared contract across all parallel implementation lanes).
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class TrustState(StrEnum):
+    HUMAN_REVIEWED = "human-reviewed"
+    MACHINE_CONFIRMED = "machine-confirmed"
+    PROPOSED = "proposed"
+    DISPUTED = "disputed"
+    EXTERNAL = "external"
+
+
+class Compartment(StrEnum):
+    WORK = "work"
+    PERSONAL = "personal"
+    FINANCE = "finance"
+    LEGAL = "legal"
+    HEALTH = "health"
+    COMMONS = "commons"
+    UNCLASSIFIED = "unclassified"
+
+
+class ProposalState(StrEnum):
+    OBSERVED = "observed"
+    PROPOSED = "proposed"
+    QUARANTINED = "quarantined"
+    VALIDATED = "validated"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    STALE = "stale"
+    DISPUTED = "disputed"
+    SUPERSEDED = "superseded"
+
+
+class SpecialistRole(StrEnum):
+    INGEST = "ingest"
+    GROW = "grow"
+    PRUNE = "prune"
+    CHALLENGE = "challenge"
+    HARVEST = "harvest"
+    VERIFY = "verify"
+
+
+class CodeAnchor(BaseModel):
+    """Links a knowledge page to a live code path and symbol for drift detection."""
+
+    model_config = ConfigDict(extra="allow")
+
+    path: str
+    symbol: str | None = None
+    sha256_prefix: str | None = None
+
+
+class OKFMetadata(BaseModel):
+    """OKF v0.3 compatible frontmatter with Stone Chisel operational extensions."""
+
+    model_config = ConfigDict(extra="allow")
+
+    id: str
+    type: str = "note"
+    title: str = ""
+    sources: list[str] = Field(default_factory=list)
+    trust: TrustState = TrustState.MACHINE_CONFIRMED
+    verified: str | None = None
+    stale_after: str | None = None
+    superseded_by: str | None = None
+    compartment: Compartment = Compartment.UNCLASSIFIED
+    venture: str = "shared"
+    published: bool = False
+    license: str | None = None
+    code_anchors: list[CodeAnchor] = Field(default_factory=list)
+    mandatory_for: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    derivation_depth: int = 0
+
+
+class KnowledgeObject(BaseModel):
+    """One parsed OKF Markdown document inside a Stone Chisel store."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    relpath: str
+    abs_path: Path | None = None
+    metadata: OKFMetadata
+    body: str
+    revision_sha256: str
+    mtime_ns: int = 0
+    size_bytes: int = 0
+
+
+class CheckFinding(BaseModel):
+    """Deterministic `stonechisel check` finding."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal[
+        "dead-path",
+        "broken-link",
+        "stale-doc",
+        "code-drift",
+        "instruction-drift",
+        "asi06-injection",
+        "schema-error",
+        "map-drift",
+    ]
+    severity: Literal["error", "warning"] = "error"
+    file: str
+    line: int = 1
+    ref: str = ""
+    message: str
+
+
+class CheckReport(BaseModel):
+    """Structured output of `stonechisel check`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    root: str
+    today: str
+    docs_checked: int
+    findings: list[CheckFinding] = Field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not any(f.severity == "error" for f in self.findings)
+
+
+class HandleEntry(BaseModel):
+    """L1 Identify handle — compact, opaque, authorization-checked."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    handle: str
+    summary: str
+    scope: str
+    trust: TrustState
+    freshness: str
+    revision_sha256: str
+    estimated_bytes: int
+
+
+class InvariantEntry(BaseModel):
+    """Out-of-band mandatory invariant compiled outside semantic retrieval."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    title: str
+    body: str
+    revision_sha256: str
+    bytes_size: int
+
+
+class RouteResponse(BaseModel):
+    """L0 Orient + L1 Identify response from Progressive Clarity `route()`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    topic_map: list[str] = Field(default_factory=list)
+    mandatory_invariants: list[InvariantEntry] = Field(default_factory=list)
+    handles: list[HandleEntry] = Field(default_factory=list)
+    withheld: dict[str, int] = Field(default_factory=dict)
+    bytes_out: int = 0
+    error: str | None = None
+
+
+class ResolvedItem(BaseModel):
+    """One L2 slice or L3 full document resolved by opaque handle."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    handle: str
+    depth: Literal["slice", "full"]
+    content: str
+    sources: list[str] = Field(default_factory=list)
+    trust: TrustState = TrustState.MACHINE_CONFIRMED
+    revision_sha256: str = ""
+
+
+class PullResponse(BaseModel):
+    """L2 Resolve / L3 Inspect response from Progressive Clarity `pull()`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[ResolvedItem] = Field(default_factory=list)
+    mandatory_invariants: list[InvariantEntry] = Field(default_factory=list)
+    refused: list[str] = Field(default_factory=list)
+    bytes_out: int = 0
+    error: str | None = None
+
+
+class Proposal(BaseModel):
+    """Quarantined Gardener Swarm change proposal."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    proposal_id: str
+    specialist: SpecialistRole
+    target_relpath: str
+    action: Literal["create", "update", "deprecate", "dispute", "harvest"]
+    state: ProposalState = ProposalState.PROPOSED
+    title: str
+    content: str
+    evidence_roots: list[str] = Field(default_factory=list)
+    derivation_depth: int = 1
+    prior_trust: TrustState | None = None
+    resulting_trust: TrustState = TrustState.MACHINE_CONFIRMED
+    created_at: str = Field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
+    rejection_reason: str | None = None
+
+
+class UtilityRecord(BaseModel):
+    """Accountable economic telemetry for one Gardener specialist."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    specialist: SpecialistRole
+    value_better_outcomes: float = 0.0
+    cost_avoided_retrieval: float = 0.0
+    cost_cultivation: float = 0.0
+    cost_review: float = 0.0
+    loss_harm: float = 0.0
+
+    @property
+    def net_utility(self) -> float:
+        return (
+            self.value_better_outcomes
+            + self.cost_avoided_retrieval
+            - self.cost_cultivation
+            - self.cost_review
+            - self.loss_harm
+        )
+
+
+class QidAttribute(BaseModel):
+    """One extracted quasi-identifier attribute class and normalized value."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    category: Literal[
+        "role",
+        "region",
+        "tenure",
+        "stack",
+        "organization",
+        "employer",
+        "date_narrow",
+        "rare_identifier",
+        "email_or_handle",
+        "path_leak",
+    ]
+    value: str
+    weight: float = Field(ge=0.0, le=10.0, default=1.0)
+    subject_token: str = "primary"
+
+
+class QidFingerprint(BaseModel):
+    """Quasi-identifier profile of a staged or published pack."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    pack_id: str
+    pack_sha256: str
+    publisher_key_id: str
+    parent_pack_sha256: str | None = None
+    attributes: list[QidAttribute] = Field(default_factory=list)
+    solo_risk_score: float = 0.0
+
+
+class IntegrityAttestation(BaseModel):
+    """Cryptographic content & manifest binding (Merkle roots + Ed25519)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: str = "stonechisel.integrity.v1"
+    pack_id: str
+    version: str
+    content_merkle_root: str
+    pack_merkle_root: str
+    file_hashes: dict[str, str]
+    publisher_public_key_b64: str
+    publisher_key_id: str
+    signature_b64: str
+    parent_pack_sha256: str | None = None
+
+
+class PccAttestation(BaseModel):
+    """Machine-checked PCC predicate witness bound to exact pack + policy hashes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: str = "stonechisel.pcc.v1"
+    pack_sha256: str
+    policy_hash: str
+    max_bytes: int
+    actual_bytes: int
+    predicates: dict[str, bool]
+    lean_verified: bool = False
+    kernel_version: str = "pcc-0.1.0"
+    passed: bool = False
+
+
+class CalibrationTrial(BaseModel):
+    """One replayable paired counterfactual trial (Arm A baseline vs Arm B treatment)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str
+    outcome: Literal["win", "loss", "tie"]
+    harm: bool = False
+    evidence_sha256: str
+
+
+class CalibrationAttestation(BaseModel):
+    """Anytime-valid exact-rational sequential calibration receipt (rejects 0-test claims)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: str = "stonechisel.calibration.v1"
+    pack_sha256: str
+    alpha_gain: str = "1/20"
+    delta_gain: str = "1/10"
+    lambda_bet: str = "1/2"
+    alpha_harm: str = "1/100"
+    rho_harm: str = "1/20"
+    min_trials: int = 10
+    trials: list[CalibrationTrial] = Field(default_factory=list)
+    wins: int = 0
+    losses: int = 0
+    ties: int = 0
+    harms: int = 0
+    gain_wealth_num: int = 1
+    gain_wealth_den: int = 1
+    harm_wealth_num: int = 1
+    harm_wealth_den: int = 1
+    status: Literal["admitted", "rejected", "insufficient_evidence"] = "insufficient_evidence"
+    reason: str = ""
+
+
+class PackManifest(BaseModel):
+    """Top-level manifest.yaml for a Common Context Pack."""
+
+    model_config = ConfigDict(extra="allow")
+
+    schema_version: str = "stonechisel.pack.v1"
+    pack_id: str
+    version: str
+    title: str
+    license: str = "MIT"
+    scope: str = "general"
+    created_at: str = Field(default_factory=lambda: date.today().isoformat())
+    publisher_key_id: str
+    parent_pack_sha256: str | None = None
+    dependencies: dict[str, str] = Field(default_factory=dict)
+    qid_fingerprint: QidFingerprint
+    limitations: list[str] = Field(default_factory=list)
+
+
+class VerificationReport(BaseModel):
+    """Offline verification & composition-safety verdict with checkable evidence."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ok: bool
+    pack_ids: list[str] = Field(default_factory=list)
+    integrity_ok: bool = False
+    pcc_ok: bool = False
+    calibration_status: Literal["admitted", "rejected", "insufficient_evidence"] = (
+        "insufficient_evidence"
+    )
+    composition_qid_ok: bool = True
+    combined_qid_score: float = 0.0
+    qid_threshold: float = 0.0
+    violated_policies: list[str] = Field(default_factory=list)
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    evidence_sha256: str = ""

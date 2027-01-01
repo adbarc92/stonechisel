@@ -1,0 +1,12 @@
+name = "pcc"
+version = "0.1.0"
+defaultTargets = ["PCC", "pcc-check"]
+
+[[lean_lib]]
+name = "PCC"
+# Build every module under PCC/, imported or not, so none can sit there unchecked.
+globs = ["PCC.+"]
+
+[[lean_exe]]
+name = "pcc-check"
+root = "Main"

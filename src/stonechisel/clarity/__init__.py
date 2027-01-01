@@ -74,9 +74,14 @@ class ProgressiveClarityEngine:
         self._domain = domain
         self.role = role
         self._index = DomainIndexManager(root)
-        # sync() leaves older SQLite files in place when a domain becomes empty.
-        self._count = self._index.sync().get(domain, 0)
-        self._policies = self._compile_policies()
+        self._policies: dict[str, list[InvariantEntry]] = {}
+        self._policy_signature: tuple[tuple[str, int, int, int], ...] = ()
+        try:
+            self._count = self._index.sync().get(domain, 0)
+            self._refresh_policies()
+        except Exception:
+            self._index.close()
+            raise
         self._verified: dict[str, tuple[int, int, str]] = {}
 
     @property
@@ -86,6 +91,21 @@ class ProgressiveClarityEngine:
 
     def close(self) -> None:
         self._index.close()
+
+    def _refresh_policies(self) -> None:
+        """Detect atomic replacements as well as edits, additions and removals."""
+        directory = self._index.layout.root / "policies"
+        stamps: list[tuple[str, int, int, int]] = []
+        if not directory.is_symlink():
+            for path in directory.glob("*.md"):
+                info = path.lstat()
+                if stat.S_ISREG(info.st_mode):
+                    stamps.append((path.name, info.st_ino, info.st_mtime_ns, info.st_size))
+        signature = tuple(sorted(stamps))
+        if signature != self._policy_signature:
+            # Publish the signature only after all mandatory policies compile.
+            self._policies = self._compile_policies() if signature else {}
+            self._policy_signature = signature
 
     def _compile_policies(self) -> dict[str, list[InvariantEntry]]:
         layout = self._index.layout
@@ -115,6 +135,7 @@ class ProgressiveClarityEngine:
         return policies
 
     def _invariants(self, scope: str | None) -> list[InvariantEntry]:
+        self._refresh_policies()
         entries = self._policies.get("*", [])
         if scope is not None and scope != "*":
             entries = entries + self._policies.get(scope.casefold(), [])

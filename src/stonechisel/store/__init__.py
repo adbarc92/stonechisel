@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import sqlite3
+from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -13,6 +16,10 @@ from typing import Any
 import yaml
 
 from stonechisel.models import Compartment, KnowledgeObject, OKFMetadata, TrustState
+
+_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+_DOMAINS = frozenset(c.value for c in Compartment)
 
 CANONICAL_DIRS: tuple[str, ...] = (
     "evidence",
@@ -163,7 +170,7 @@ def _split_frontmatter(raw: str) -> tuple[dict[str, Any], str]:
     else:
         body = normalized[end + 5 :]
     yaml_block = normalized[4:end]
-    loaded = yaml.safe_load(yaml_block)
+    loaded = yaml.load(yaml_block, Loader=_LOADER)
     if not isinstance(loaded, dict):
         return {}, normalized
     return dict(loaded), body
@@ -197,7 +204,7 @@ def render_okf_document(metadata: OKFMetadata, body: str) -> str:
         if v == [] and k in {"sources", "code_anchors", "mandatory_for", "tags"}:
             continue
         cleaned[k] = v
-    yaml_text = yaml.safe_dump(cleaned, sort_keys=False, allow_unicode=True).strip()
+    yaml_text = yaml.dump(cleaned, Dumper=_DUMPER, sort_keys=False, allow_unicode=True).strip()
     body_clean = body.lstrip("\n")
     if body_clean and not body_clean.endswith("\n"):
         body_clean += "\n"
@@ -214,69 +221,87 @@ def write_okf_document(path: Path, metadata: OKFMetadata, body: str) -> Path:
     return path
 
 
-def _iter_markdown_files(root: Path, *, in_place: bool) -> list[Path]:
-    found: list[Path] = []
+def _iter_markdown_files(root: Path, *, in_place: bool) -> list[tuple[str, Path]]:
+    """Use directory entries for link checks without an extra stat per document."""
+    found: list[tuple[str, Path]] = []
+
+    def visit(directory: Path, prefix: str) -> None:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name = entry.name
+                if entry.is_dir(follow_symlinks=False):
+                    if name not in _SKIP_DIRS and not name.startswith("."):
+                        visit(Path(entry.path), f"{prefix}{name}/")
+                elif name.lower().endswith(".md") and entry.is_file(follow_symlinks=False):
+                    found.append((prefix + name, Path(entry.path)))
+
     if in_place:
-        scan_roots = [root]
+        visit(root, "")
     else:
-        scan_roots = [
-            root / d for d in ("pages", "decisions", "policies", "imports") if (root / d).is_dir()
-        ]
-        if (root / "CLAUDE.md").is_file():
-            found.append(root / "CLAUDE.md")
-        if (root / "AGENTS.md").is_file():
-            found.append(root / "AGENTS.md")
-
-    seen: set[Path] = set(found)
-    for base in scan_roots:
-        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-            dirnames[:] = sorted(
-                d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")
-            )
-            for fname in sorted(filenames):
-                if not fname.lower().endswith(".md"):
-                    continue
-                full = Path(dirpath) / fname
-                if full.is_symlink() or full in seen:
-                    continue
-                seen.add(full)
-                found.append(full)
-    found.sort(key=lambda p: p.relative_to(root).as_posix())
-    return found
+        for name in ("pages", "decisions", "policies", "imports"):
+            directory = root / name
+            if directory.is_dir() and not directory.is_symlink():
+                visit(directory, name + "/")
+        for name in ("CLAUDE.md", "AGENTS.md"):
+            path = root / name
+            if path.is_file() and not path.is_symlink():
+                found.append((name, path))
+    return sorted(found)
 
 
-def load_all_objects(root: Path) -> list[KnowledgeObject]:
-    """Load all active OKF Markdown objects in a store or in-place repository."""
+def _parse_object(
+    layout: StoreLayout, rel: str, path: Path, raw: bytes, revision: str
+) -> KnowledgeObject:
+    fallback = re.sub(r"[^a-zA-Z0-9._-]+", "-", rel.removesuffix(".md")).strip("-")
+    meta, body = parse_okf_document(
+        raw.decode("utf-8", errors="replace"),
+        fallback_id=fallback or "doc",
+        default_compartment=Compartment.WORK if layout.in_place else Compartment.UNCLASSIFIED,
+    )
+    return KnowledgeObject(
+        relpath=rel,
+        abs_path=path,
+        metadata=meta,
+        body=body,
+        revision_sha256=revision,
+        mtime_ns=path.stat().st_mtime_ns,
+        size_bytes=len(raw),
+    )
+
+
+# YAML constructors can also raise ValueError (including Pydantic ValidationError)
+# or OverflowError on malformed scalar values.
+_DOCUMENT_ERRORS = (yaml.YAMLError, ValueError, OverflowError, RecursionError, OSError)
+
+
+def _load_objects(root: Path, errors: list[tuple[str, str]] | None) -> list[KnowledgeObject]:
     layout = resolve_layout(root)
     objects: list[KnowledgeObject] = []
-    for path in _iter_markdown_files(layout.root, in_place=layout.in_place):
-        rel = path.relative_to(layout.root).as_posix()
-        raw_bytes = path.read_bytes()
-        rev = hashlib.sha256(raw_bytes).hexdigest()
-        raw_text = raw_bytes.decode("utf-8", errors="replace")
-        default_comp = Compartment.WORK if layout.in_place else Compartment.UNCLASSIFIED
-        fallback_id = re.sub(r"[^a-zA-Z0-9._-]+", "-", rel.removesuffix(".md")).strip("-")
-        meta, body = parse_okf_document(
-            raw_text, fallback_id=fallback_id or "doc", default_compartment=default_comp
-        )
-        st = path.stat()
-        objects.append(
-            KnowledgeObject(
-                relpath=rel,
-                abs_path=path,
-                metadata=meta,
-                body=body,
-                revision_sha256=rev,
-                mtime_ns=st.st_mtime_ns,
-                size_bytes=st.st_size,
-            )
-        )
+    for rel, path in _iter_markdown_files(layout.root, in_place=layout.in_place):
+        try:
+            raw = path.read_bytes()
+            objects.append(_parse_object(layout, rel, path, raw, hashlib.sha256(raw).hexdigest()))
+        except _DOCUMENT_ERRORS as exc:
+            if errors is None:
+                raise
+            errors.append((rel, str(exc)))
     return objects
 
 
+def load_all_objects(root: Path) -> list[KnowledgeObject]:
+    """Load active Markdown objects, raising on the first invalid document."""
+    return _load_objects(root, None)
+
+
+def load_all_objects_resilient(root: Path) -> tuple[list[KnowledgeObject], list[tuple[str, str]]]:
+    """Return valid objects and (relative path, diagnostic) for each failed document."""
+    errors: list[tuple[str, str]] = []
+    return _load_objects(root, errors), errors
+
+
 def make_opaque_handle(domain: str, relpath: str, obj_id: str) -> str:
-    """Stable opaque handle (`UNIT-<8hex>`) scoped to one visibility domain."""
-    digest = hashlib.blake2b(f"{domain}\0{relpath}\0{obj_id}".encode(), digest_size=4).hexdigest()
+    """Stable opaque handle (`UNIT-<12hex>`) scoped to one visibility domain."""
+    digest = hashlib.blake2b(f"{domain}\0{relpath}\0{obj_id}".encode(), digest_size=6).hexdigest()
     return f"UNIT-{digest}"
 
 
@@ -314,7 +339,50 @@ CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
     content='docs',
     content_rowid='rowid'
 );
+CREATE TRIGGER IF NOT EXISTS docs_ai AFTER INSERT ON docs BEGIN
+    INSERT INTO docs_fts(rowid, title, body) VALUES (new.rowid, new.title, new.body);
+END;
+CREATE TRIGGER IF NOT EXISTS docs_ad AFTER DELETE ON docs BEGIN
+    INSERT INTO docs_fts(docs_fts, rowid, title, body)
+    VALUES ('delete', old.rowid, old.title, old.body);
+END;
+CREATE TRIGGER IF NOT EXISTS docs_au AFTER UPDATE ON docs BEGIN
+    INSERT INTO docs_fts(docs_fts, rowid, title, body)
+    VALUES ('delete', old.rowid, old.title, old.body);
+    INSERT INTO docs_fts(rowid, title, body) VALUES (new.rowid, new.title, new.body);
+END;
 """
+
+_UPSERT_SQL = """
+INSERT INTO docs (
+    handle, obj_id, relpath, title, trust, compartment,
+    revision_sha256, body, sources_json, freshness, mtime_ns, size_bytes
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(relpath) DO UPDATE SET
+    handle=excluded.handle, obj_id=excluded.obj_id, title=excluded.title,
+    trust=excluded.trust, compartment=excluded.compartment,
+    revision_sha256=excluded.revision_sha256, body=excluded.body,
+    sources_json=excluded.sources_json, freshness=excluded.freshness,
+    mtime_ns=excluded.mtime_ns, size_bytes=excluded.size_bytes
+"""
+
+
+def _doc_values(obj: KnowledgeObject) -> tuple[str | int, ...]:
+    meta = obj.metadata
+    return (
+        make_opaque_handle(meta.compartment.value, obj.relpath, meta.id),
+        meta.id,
+        obj.relpath,
+        meta.title,
+        meta.trust.value,
+        meta.compartment.value,
+        obj.revision_sha256,
+        obj.body,
+        json.dumps(meta.sources),
+        meta.verified or meta.stale_after or "unverified",
+        obj.mtime_ns,
+        obj.size_bytes,
+    )
 
 
 class DomainIndexManager:
@@ -334,108 +402,125 @@ class DomainIndexManager:
         return self.layout.index_dir / f"{_sanitize_domain(domain)}.sqlite"
 
     def _connect(self, domain: str) -> sqlite3.Connection:
-        key = _sanitize_domain(domain)
-        if key not in self._conns:
-            db_path = self.db_path_for(key)
-            db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(db_path))
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(_SCHEMA_SQL)
-            self._conns[key] = conn
-        return self._conns[key]
+        if domain not in self._conns:
+            conn = sqlite3.connect(self.db_path_for(domain))
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                # CREATE IF NOT EXISTS cannot backfill a missing external-content
+                # table. Invalidate the pair before trusting any cached revisions.
+                tables = conn.execute(
+                    "SELECT name FROM sqlite_schema WHERE name IN ('docs', 'docs_fts')"
+                ).fetchall()
+                if len(tables) == 1:
+                    raise sqlite3.DatabaseError("Incomplete disposable index")
+                conn.executescript(_SCHEMA_SQL)
+            except sqlite3.DatabaseError:
+                conn.close()
+                raise
+            self._conns[domain] = conn
+        return self._conns[domain]
 
     def close(self) -> None:
         for conn in self._conns.values():
             conn.close()
         self._conns.clear()
 
-    def sync(self) -> dict[str, int]:
-        """Synchronize all active store objects into their respective per-domain SQLite DBs."""
-        import json
+    def _discard(self, path: Path) -> None:
+        conn = self._conns.pop(path.stem, None)
+        if conn is not None:
+            conn.close()
+        for suffix in ("", "-wal", "-shm"):
+            path.with_name(path.name + suffix).unlink(missing_ok=True)
 
-        objects = load_all_objects(self.layout.root)
-        by_domain: dict[str, list[KnowledgeObject]] = {}
-        for obj in objects:
-            if obj.relpath.startswith("policies/"):
-                continue  # Mandatory policies are compiled out-of-band, never in semantic FTS
-            domain = obj.metadata.compartment.value
-            by_domain.setdefault(domain, []).append(obj)
+    def _reset_failed(self, domain: str, exc: sqlite3.DatabaseError) -> None:
+        # Never unlink a healthy database under another writer.
+        code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+        if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise exc
+        self._discard(self.db_path_for(domain))
 
-        counts: dict[str, int] = {}
-        for domain, domain_objs in by_domain.items():
-            conn = self._connect(domain)
-            existing = {
-                row["relpath"]: (row["mtime_ns"], row["size_bytes"], row["revision_sha256"])
-                for row in conn.execute(
-                    "SELECT relpath, mtime_ns, size_bytes, revision_sha256 FROM docs"
-                )
-            }
-            desired = {
-                obj.relpath: (obj.mtime_ns, obj.size_bytes, obj.revision_sha256)
-                for obj in domain_objs
-            }
-            if existing == desired:
-                counts[domain] = len(domain_objs)
+    def _cached_documents(self) -> tuple[dict[str, set[str]], dict[tuple[str, str], str]]:
+        existing: dict[str, set[str]] = {}
+        cached: dict[tuple[str, str], str] = {}
+        paths = {self.db_path_for(domain) for domain in self._conns}
+        for file in self.layout.index_dir.glob("*.sqlite*"):
+            if file.suffix in {".sqlite", ".sqlite-wal", ".sqlite-shm"}:
+                paths.add(file.with_suffix(".sqlite"))
+        for path in paths:
+            domain = path.stem
+            if domain not in _DOMAINS or path.is_symlink() or not path.exists():
+                self._discard(path)
                 continue
+            try:
+                rows = self._connect(domain).execute(
+                    "SELECT relpath, revision_sha256, obj_id, handle, compartment FROM docs"
+                ).fetchall()
+            except sqlite3.DatabaseError as exc:
+                self._reset_failed(domain, exc)
+                continue
+            existing[domain] = {row["relpath"] for row in rows}
+            for rel, revision, obj_id, handle, compartment in rows:
+                if compartment == domain and handle == make_opaque_handle(domain, rel, obj_id):
+                    cached[rel, revision] = domain
+        return existing, cached
 
-            with conn:
-                conn.execute("DELETE FROM docs")
-                for obj in domain_objs:
-                    handle = make_opaque_handle(domain, obj.relpath, obj.metadata.id)
-                    freshness = obj.metadata.verified or obj.metadata.stale_after or "unverified"
-                    conn.execute(
-                        """
-                        INSERT INTO docs (
-                            handle, obj_id, relpath, title, trust, compartment,
-                            revision_sha256, body, sources_json, freshness, mtime_ns, size_bytes
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            handle,
-                            obj.metadata.id,
-                            obj.relpath,
-                            obj.metadata.title,
-                            obj.metadata.trust.value,
-                            obj.metadata.compartment.value,
-                            obj.revision_sha256,
-                            obj.body,
-                            json.dumps(obj.metadata.sources),
-                            freshness,
-                            obj.mtime_ns,
-                            obj.size_bytes,
-                        ),
-                    )
-                conn.execute("INSERT INTO docs_fts(docs_fts) VALUES('rebuild')")
-            counts[domain] = len(domain_objs)
-        return counts
+    def sync(self) -> dict[str, int]:
+        """Hash every active document once. Only parse and index changed revisions."""
+        return self._sync(retry=True)
 
-    def search(self, query: str, *, domain: str = "work", limit: int = 10) -> list[SearchHit]:
-        """Search strictly within one isolated domain SQLite database."""
-        import json
+    def _sync(self, *, retry: bool) -> dict[str, int]:
+        existing, cached = self._cached_documents()
+        desired: dict[str, set[str]] = defaultdict(set)
+        changes: dict[str, list[KnowledgeObject]] = defaultdict(list)
+        for rel, path in _iter_markdown_files(self.layout.root, in_place=self.layout.in_place):
+            if rel.partition("/")[0].casefold() == "policies":
+                continue  # Policies never participate in semantic ranking.
+            try:
+                raw = path.read_bytes()
+                revision = hashlib.sha256(raw).hexdigest()
+                cached_domain = cached.get((rel, revision))
+                if cached_domain is not None:
+                    desired[cached_domain].add(rel)
+                    continue
+                obj = _parse_object(self.layout, rel, path, raw, revision)
+            except _DOCUMENT_ERRORS:
+                # An invalid or unreadable replacement must revoke the prior revision.
+                continue
+            domain = obj.metadata.compartment.value
+            changes[domain].append(obj)
+            desired[domain].add(rel)
 
-        db_path = self.db_path_for(domain)
-        if not db_path.is_file():
+        for domain in existing.keys() - desired.keys():
+            self._discard(self.db_path_for(domain))
+        for domain, active in desired.items():
+            removed = existing.get(domain, set()) - active
+            if not removed and domain not in changes:
+                continue
+            try:
+                with self._connect(domain) as conn:
+                    conn.executemany("DELETE FROM docs WHERE relpath = ?", ((p,) for p in removed))
+                    conn.executemany(_UPSERT_SQL, map(_doc_values, changes[domain]))
+            except sqlite3.DatabaseError as exc:
+                if not retry:
+                    raise
+                self._reset_failed(domain, exc)
+                # Re-read Markdown since the discarded index supplied unchanged rows.
+                return self._sync(retry=False)
+        return {domain: len(paths) for domain, paths in desired.items()}
+
+    def _query(self, domain: str, sql: str, params: Sequence[str | int]) -> list[SearchHit]:
+        path = self.db_path_for(domain)
+        if domain not in _DOMAINS or not path.is_file() or path.is_symlink():
             return []
-        fts_q = _fts_query(query)
-        conn = self._connect(domain)
-        if not fts_q:
-            rows = conn.execute(
-                "SELECT *, 0.0 AS score FROM docs ORDER BY relpath ASC LIMIT ?",
-                (limit,),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT d.*, bm25(docs_fts) AS score
-                FROM docs_fts
-                JOIN docs d ON d.rowid = docs_fts.rowid
-                WHERE docs_fts MATCH ?
-                ORDER BY score ASC, d.relpath ASC
-                LIMIT ?
-                """,
-                (fts_q, limit),
-            ).fetchall()
+        try:
+            rows = self._connect(domain).execute(sql, params).fetchall()
+        except sqlite3.DatabaseError as exc:
+            self._reset_failed(domain, exc)
+            if domain not in self.sync():
+                return []
+            rows = self._connect(domain).execute(sql, params).fetchall()
         return [
             SearchHit(
                 handle=str(r["handle"]),
@@ -454,36 +539,36 @@ class DomainIndexManager:
             for r in rows
         ]
 
+    def search(self, query: str, *, domain: str = "work", limit: int = 10) -> list[SearchHit]:
+        """Search strictly within one isolated domain SQLite database."""
+        fts_q = _fts_query(query)
+        if not fts_q:
+            return self._query(
+                domain, "SELECT *, 0.0 AS score FROM docs ORDER BY relpath ASC LIMIT ?", (limit,)
+            )
+        return self._query(
+            domain,
+            """
+            SELECT d.*, bm25(docs_fts) AS score
+            FROM docs_fts
+            JOIN docs d ON d.rowid = docs_fts.rowid
+            WHERE docs_fts MATCH ?
+            ORDER BY score ASC, d.relpath ASC
+            LIMIT ?
+            """,
+            (fts_q, limit),
+        )
+
     def get_by_handles(self, handles: list[str], *, domain: str = "work") -> dict[str, SearchHit]:
         """Resolve opaque handles strictly inside one isolated domain SQLite database."""
-        import json
-
-        db_path = self.db_path_for(domain)
-        if not db_path.is_file() or not handles:
-            return {}
-        conn = self._connect(domain)
-        placeholders = ",".join("?" for _ in handles)
-        rows = conn.execute(
-            f"SELECT *, 0.0 AS score FROM docs WHERE handle IN ({placeholders})",
-            handles,
-        ).fetchall()
-        return {
-            str(r["handle"]): SearchHit(
-                handle=str(r["handle"]),
-                obj_id=str(r["obj_id"]),
-                relpath=str(r["relpath"]),
-                title=str(r["title"]),
-                trust=TrustState(str(r["trust"])),
-                compartment=Compartment(str(r["compartment"])),
-                revision_sha256=str(r["revision_sha256"]),
-                score=0.0,
-                body=str(r["body"]),
-                sources=tuple(json.loads(str(r["sources_json"]))),
-                freshness=str(r["freshness"]),
-                size_bytes=int(r["size_bytes"]),
-            )
-            for r in rows
-        }
+        hits: dict[str, SearchHit] = {}
+        # Keep even large MCP requests below SQLite's bind parameter limit.
+        for start in range(0, len(handles), 900):
+            batch = handles[start : start + 900]
+            placeholders = ",".join("?" for _ in batch)
+            sql = f"SELECT *, 0.0 AS score FROM docs WHERE handle IN ({placeholders})"
+            hits.update((hit.handle, hit) for hit in self._query(domain, sql, batch))
+        return hits
 
     def list_domain_docs(self, *, domain: str = "work", limit: int = 100) -> list[SearchHit]:
         return self.search("", domain=domain, limit=limit)

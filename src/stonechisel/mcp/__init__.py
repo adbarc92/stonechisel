@@ -3,15 +3,27 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
-from contextlib import closing
+from collections.abc import Callable
+from contextlib import ExitStack
+from functools import cache
 from pathlib import Path
-from typing import Literal, TextIO
+from typing import BinaryIO, Literal, TextIO
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from stonechisel import __version__
 from stonechisel.clarity import ProgressiveClarityEngine
+
+MAX_LINE_BYTES = 1_048_576
+
+# Check reflected IDs and tool output too. Refuse a payload as a whole rather
+# than silently modifying a mandatory policy or invalidating its byte count.
+_HOST_PATH = re.compile(
+    r"(?i)\b[a-z]:[\\/]|\\\\[\w.-]+\\|file://|"
+    r"(?<![\w./])/(?:[\w.~+-]+/|home\b|users\b|tmp\b|var\b|etc\b|root\b)"
+)
 
 
 class _Arguments(BaseModel):
@@ -52,9 +64,11 @@ def _error(request_id: object, code: int, message: str) -> dict[str, object]:
     return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
 
 
-def _respond(engine: ProgressiveClarityEngine, line: str) -> dict[str, object] | None:
+def _respond(
+    get_engine: Callable[[], ProgressiveClarityEngine], line: bytes
+) -> dict[str, object] | None:
     try:
-        request = json.loads(line)
+        request = json.loads(line.decode("utf-8"))
     except (ValueError, RecursionError):
         return _error(None, -32700, "Parse error")
 
@@ -66,6 +80,7 @@ def _respond(engine: ProgressiveClarityEngine, line: str) -> dict[str, object] |
         not isinstance(method, str)
         or not isinstance(request_id, str | int | None)
         or isinstance(request_id, bool)
+        or (isinstance(request_id, str) and _HOST_PATH.search(request_id))
     ):
         return _error(None, -32600, "Invalid Request")
     if "id" not in request:
@@ -101,7 +116,10 @@ def _respond(engine: ProgressiveClarityEngine, line: str) -> dict[str, object] |
         except ValidationError:
             return _error(request_id, -32602, "Invalid tool arguments")
         try:
-            payload = arguments.run(engine)
+            payload = arguments.run(get_engine())
+            # Escaped whitespace in JSON must not hide the start of a path.
+            if _HOST_PATH.search(re.sub(r"\\[nrt]", " ", payload)):
+                return _error(request_id, -32603, "Internal error")
         except Exception:
             # Keep the session alive without exposing local paths or database errors.
             return _error(request_id, -32603, "Internal error")
@@ -109,6 +127,12 @@ def _respond(engine: ProgressiveClarityEngine, line: str) -> dict[str, object] |
     else:
         return _error(request_id, -32601, "Method not found")
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+
+def _read_chunk(source: BinaryIO | TextIO) -> bytes:
+    # Leave room for CRLF. Real stdio is bounded before UTF-8 decoding.
+    chunk = source.readline(MAX_LINE_BYTES + 2)
+    return chunk.encode("utf-8", "surrogatepass") if isinstance(chunk, str) else chunk
 
 
 def run_mcp_stdio(
@@ -120,12 +144,26 @@ def run_mcp_stdio(
     stdout: TextIO | None = None,
 ) -> None:
     """Serve a single domain until EOF, leaving ownership of both streams to the caller."""
-    source = sys.stdin if stdin is None else stdin
+    source: BinaryIO | TextIO = getattr(sys.stdin, "buffer", sys.stdin) if stdin is None else stdin
     target = sys.stdout if stdout is None else stdout
-    with closing(ProgressiveClarityEngine(root, role=role, domain=domain)) as engine:
-        for line in source:
-            if not line.strip():
+    with ExitStack() as stack:
+        # Open the store inside the tool error boundary so startup failures
+        # cannot leak a traceback and non-tool requests need no disk access.
+        @cache
+        def get_engine() -> ProgressiveClarityEngine:
+            engine = ProgressiveClarityEngine(root, role=role, domain=domain)
+            stack.callback(engine.close)
+            return engine
+
+        while line := _read_chunk(source):
+            response: dict[str, object] | None
+            if len(line.removesuffix(b"\n").removesuffix(b"\r")) > MAX_LINE_BYTES:
+                while line and not line.endswith(b"\n"):
+                    line = _read_chunk(source)
+                response = _error(None, -32600, "Request too large")
+            elif not line.strip():
                 continue
-            response = _respond(engine, line)
+            else:
+                response = _respond(get_engine, line)
             if response is not None:
                 print(json.dumps(response), file=target, flush=True)

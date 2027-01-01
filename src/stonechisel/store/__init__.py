@@ -1,4 +1,4 @@
-"""Sovereign Soil: OKF v0.3 Markdown store, Day-1 in-place mode, and per-domain SQLite FTS5 isolation."""
+"""Sovereign Soil: OKF v0.3 store, Day-1 in-place mode, and per-domain SQLite isolation."""
 
 from __future__ import annotations
 

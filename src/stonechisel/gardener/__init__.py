@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from pydantic import TypeAdapter
 
+from stonechisel.audit import scan_asi06_injection
 from stonechisel.models import (
     Compartment,
     OKFMetadata,
@@ -171,8 +172,9 @@ class GardenerRuntime:
             return "Derivation depth exceeds the configured limit"
         if not prop.evidence_roots:
             return "Missing evidence roots"
-        content = unicodedata.normalize("NFKC", prop.content)
-        if _DIRECTIVE.search(re.sub(r"[\u200b-\u200d\ufeff]", "", content)):
+        if scan_asi06_injection(prop.content) or _DIRECTIVE.search(
+            re.sub(r"[\u200b-\u200d\ufeff]", "", unicodedata.normalize("NFKC", prop.content))
+        ):
             return "Untrusted directive override"
         return None
 

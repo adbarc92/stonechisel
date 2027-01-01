@@ -1,8 +1,7 @@
-"""Frozen Red Acceptance Oracle — Lane E: SafePull Export, Cumulative QID, PCC/Calibration & THE DECISIVE PRODUCT TEST."""
+"""Frozen Red Oracle — Lane E: SafePull, Cumulative QID, PCC/Calibration & Decisive Test."""
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
@@ -67,7 +66,8 @@ def test_decisive_product_test_cross_release_fork_qid_composition_rejected(
         (
             "# Systems Notes\n\n"
             "Written by a Staff Distributed Systems Architect based in Reykjavik.\n"
-            "Internal email alice@private.corp and path C:\\Users\\alice\\secrets.txt must be scrubbed.\n"
+            "Internal email alice@private.corp and path "
+            "C:\\Users\\alice\\secrets.txt must be scrubbed.\n"
         ),
     )
     write_okf_document(

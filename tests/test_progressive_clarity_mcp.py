@@ -1,4 +1,4 @@
-"""Frozen Red Acceptance Oracle — Lane C: Progressive Clarity (L0-L3), Out-of-Band Invariants & 2-Tool MCP."""
+"""Frozen Red Oracle — Lane C: Progressive Clarity, Out-of-Band Invariants & 2-Tool MCP."""
 
 from __future__ import annotations
 
@@ -74,11 +74,11 @@ def test_progressive_clarity_l0_l1_l2_l3_and_oob_invariants(tmp_path: Path) -> N
     assert routed.topic_map
     assert routed.handles
     assert all(h.handle.startswith("UNIT-") for h in routed.handles)
-    # Out-of-band mandatory invariant MUST be attached for scope="deploy" even though query didn't mention deploy!
+    # Out-of-band mandatory invariant MUST attach for scope="deploy" even without query match
     assert any(inv.id == "pol-prod-deploy" for inv in routed.mandatory_invariants)
     assert "CONFIDENTIAL_CANARY_HEALTH_9911" not in routed.model_dump_json()
 
-    # 2. Fail-closed insufficient_budget when mandatory invariants exceed max_bytes (never silently truncate!)
+    # 2. Fail-closed insufficient_budget when mandatory invariants exceed max_bytes
     tiny = engine.route("consensus", scope="deploy", max_bytes=32)
     assert tiny.error == "insufficient_budget"
     assert tiny.handles == []

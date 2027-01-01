@@ -1,4 +1,4 @@
-"""Frozen Red Acceptance Oracle — Lane A: OKF v0.3 Store, Day-1 In-Place Mode & Per-Domain Isolation."""
+"""Frozen Red Acceptance Oracle — Lane A: OKF v0.3 Store, In-Place Mode & Per-Domain Isolation."""
 
 from __future__ import annotations
 

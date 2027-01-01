@@ -1,4 +1,4 @@
-"""Frozen Red Acceptance Oracle — Lane D: Quarantined Gardener Swarm, Trust Downgrade & Utility Budgets."""
+"""Frozen Red Oracle — Lane D: Quarantined Gardener Swarm, Trust Downgrade & Utility Budgets."""
 
 from __future__ import annotations
 

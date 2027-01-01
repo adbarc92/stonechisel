@@ -403,6 +403,7 @@ class DomainIndexManager:
 
     def _connect(self, domain: str) -> sqlite3.Connection:
         if domain not in self._conns:
+            self.layout.index_dir.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(self.db_path_for(domain))
             try:
                 conn.row_factory = sqlite3.Row
@@ -445,12 +446,16 @@ class DomainIndexManager:
         existing: dict[str, set[str]] = {}
         cached: dict[tuple[str, str], str] = {}
         paths = {self.db_path_for(domain) for domain in self._conns}
-        for file in self.layout.index_dir.glob("*.sqlite*"):
-            if file.suffix in {".sqlite", ".sqlite-wal", ".sqlite-shm"}:
-                paths.add(file.with_suffix(".sqlite"))
+        if self.layout.index_dir.is_dir():
+            for file in self.layout.index_dir.glob("*.sqlite*"):
+                if file.suffix in {".sqlite", ".sqlite-wal", ".sqlite-shm"}:
+                    paths.add(file.with_suffix(".sqlite"))
         for path in paths:
             domain = path.stem
-            if domain not in _DOMAINS or path.is_symlink() or not path.exists():
+            if domain not in _DOMAINS or path.is_symlink():
+                # Never delete unrelated user/external SQLite databases or links.
+                continue
+            if not path.exists():
                 self._discard(path)
                 continue
             try:

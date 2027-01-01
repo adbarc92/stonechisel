@@ -286,11 +286,12 @@ def status(
 ) -> None:
     """Show read-only store health, compartments, proposals, mounted packs, QID ledger, and Lean."""
     layout = resolve_layout(path)
-    cfg = (
-        tomllib.loads(layout.config_path.read_text(encoding="utf-8"))
-        if layout.config_path.is_file()
-        else {}
-    )
+    cfg: dict[str, object] = {}
+    if layout.config_path.is_file():
+        try:
+            cfg = tomllib.loads(layout.config_path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            cfg = {}
     objs, _ = load_all_objects_resilient(layout.root)
     comp_counts = dict(sorted(Counter(o.metadata.compartment.value for o in objs).items()))
 
@@ -301,7 +302,11 @@ def status(
             if pf.is_file() and not pf.is_symlink():
                 try:
                     data = json.loads(pf.read_text(encoding="utf-8"))
-                    if data.get("state") in {"proposed", "quarantined", "validated"}:
+                    if not isinstance(data, dict) or data.get("state") in {
+                        "proposed",
+                        "quarantined",
+                        "validated",
+                    }:
                         pending += 1
                 except (OSError, ValueError):
                     pending += 1
@@ -331,7 +336,7 @@ def status(
         root=str(layout.root),
         in_place=layout.in_place,
         turn0_broadcast=str(cfg.get("turn0_broadcast", "disabled_silent")),
-        qid_threshold=float(cfg.get("qid_threshold", 4.0)),
+        qid_threshold=float(cast(int | float | str, cfg.get("qid_threshold", 4.0))),
         total_docs=len(objs),
         compartment_counts=comp_counts,
         pending_proposals=pending,

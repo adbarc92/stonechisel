@@ -1,8 +1,11 @@
 """Build the same scanned operations for preview and execution."""
 
+import posixpath
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote, unquote
 
 from stonechisel.audit import scan_asi06_injection
 from stonechisel.models import Compartment, OKFMetadata, OnboardItemPlan, TrustState
@@ -27,6 +30,56 @@ def _scope(path: Path, default: Compartment) -> Compartment:
         if segment.lower() in Compartment:
             return Compartment(segment.lower())
     return default
+
+
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)")
+_MD_LINK = re.compile(
+    r"`+[^`\n]+`+|(\[[^\[\]\n]*\]\(\s*)(<[^>]+>|(?:[^\s()]|\([^()]*\))+)"
+    r"(\s*(?:\"[^\"]*\"|'[^']*'|\([^()]*\))?\s*\))"
+)
+_EXTERNAL_URL = re.compile(r"^(?:[a-zA-Z][\w+.-]*:|[/\\#])")
+
+
+def _rewrite_relocated_links(
+    source_rel: str, target_rel: str, body: str, relocation_map: dict[str, str]
+) -> str:
+    """Preserve relative Markdown links when ADRs move to decisions/ and pages to pages/."""
+    src_parent = posixpath.dirname(source_rel)
+    dst_parent = posixpath.dirname(target_rel)
+
+    def replace(match: re.Match[str]) -> str:
+        if not match[1]:
+            return match[0]
+        raw_link = match[2]
+        unwrapped = raw_link.removeprefix("<").removesuffix(">")
+        if _EXTERNAL_URL.match(unwrapped):
+            return match[0]
+        path_part, sep, suffix = unwrapped.partition("#")
+        if not path_part:
+            return match[0]
+        resolved = posixpath.normpath(posixpath.join(src_parent, unquote(path_part)))
+        mapped = relocation_map.get(resolved.casefold())
+        if mapped is None:
+            return match[0]
+        new_rel = quote(posixpath.relpath(mapped, dst_parent))
+        if sep:
+            new_rel += "#" + suffix
+        if raw_link.startswith("<") and raw_link.endswith(">"):
+            new_rel = f"<{new_rel}>"
+        return f"{match[1]}{new_rel}{match[3]}"
+
+    lines = body.splitlines(keepends=True)
+    fence = ""
+    for idx, line in enumerate(lines):
+        marker = _FENCE.match(line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+        elif marker:
+            fence = marker[1]
+        else:
+            lines[idx] = _MD_LINK.sub(replace, line)
+    return "".join(lines)
 
 
 def _decision(path: Path) -> bool:
@@ -115,6 +168,14 @@ def steps(
     imported: set[str] = set()
     base = source if source.is_dir() else source.parent
     vault = Vault(paths) if kind == "obsidian" and not ingest else None
+    relocation_map: dict[str, str] = {}
+    if kind == "git-markdown" and not ingest:
+        for p in paths:
+            if p.suffix.lower() == ".md":
+                rel_p = p.as_posix()
+                relocation_map[rel_p.casefold()] = (
+                    "decisions/" if _decision(p) else "pages/"
+                ) + rel_p
     if default is None:
         if kind == "yourcontext":
             default = configured_compartment(source, warnings)
@@ -184,6 +245,8 @@ def steps(
         item.target_relpath = ("decisions/" if decision else "pages/") + rel
         item.trust = TrustState.MACHINE_CONFIRMED
         meta, body = parse_note(path, text, vault, item.warnings)
+        if relocation_map and item.target_relpath is not None:
+            body = _rewrite_relocated_links(rel, item.target_relpath, body, relocation_map)
         if decision:
             meta.type = "decision"
         yield from _document(item, meta, body, text, f"evidence/{kind}/{rel}", raw)

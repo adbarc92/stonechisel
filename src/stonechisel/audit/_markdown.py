@@ -62,9 +62,9 @@ def markdown_targets(
     if entries is None:
         entries = _iter_markdown_files(root, in_place=True)
     return {
-        key.casefold()
+        key
         for relpath, path in entries
-        for key in (path.stem, relpath.removesuffix(".md"))
+        for key in (path.stem.casefold(), relpath.casefold().removesuffix(".md"))
     }
 
 

@@ -30,9 +30,17 @@ def files(source: Path, warnings: list[str] | None = None) -> list[Path]:
 
     result = []
     for root, dirs, names in source.walk(on_error=unreadable):
-        dirs[:] = [
-            d for d in dirs if d.lower() not in {".git", ".obsidian"} and not linked(root / d)
-        ]
+        kept: list[str] = []
+        for d in sorted(dirs):
+            if d.lower() in {".git", ".obsidian"} or linked(root / d):
+                continue
+            if d.startswith("."):
+                if warnings is not None:
+                    rel_dir = (root / d).relative_to(source).as_posix()
+                    warnings.append(f"Skipped hidden directory: {rel_dir}")
+                continue
+            kept.append(d)
+        dirs[:] = kept
         for name in names:
             path = root / name
             if name.lower() != ".git" and not linked(path) and path.is_file():

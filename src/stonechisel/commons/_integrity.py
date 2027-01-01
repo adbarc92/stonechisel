@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from base64 import b64decode, b64encode
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
@@ -105,6 +107,56 @@ class PublisherKeypair:
 
 def generate_publisher_keypair() -> PublisherKeypair:
     return PublisherKeypair(Ed25519PrivateKey.generate())
+
+
+def _key_document(keypair: PublisherKeypair) -> bytes:
+    private = b64encode(keypair.private_key.private_bytes_raw()).decode("ascii")
+    return canonical({"key_id": keypair.key_id, "private_key_b64": private})
+
+
+def _check_key_path(path: Path) -> None:
+    if any(p.is_symlink() or p.is_junction() for p in (path, *path.parents)):
+        raise CommonsError("Publisher key path contains a link")
+
+
+def save_publisher_keypair(
+    keypair: PublisherKeypair, path: Path, *, overwrite: bool = False
+) -> Path:
+    """Publish a complete, owner-only key file without following an existing target."""
+    _check_key_path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as staging:
+        temporary = Path(staging) / "publisher.key"
+        with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+            f.write(_key_document(keypair))
+        if os.name == "posix":
+            temporary.chmod(0o600)
+        if overwrite:
+            temporary.replace(path)
+        else:
+            # Atomic create-if-absent, even with concurrent publishers.
+            os.link(temporary, path)
+    return path
+
+
+def load_publisher_keypair(path: Path) -> PublisherKeypair:
+    """Load the canonical Ed25519 key and verify its derived public identity."""
+    _check_key_path(path)
+    if not path.is_file():
+        raise CommonsError("Expected a regular publisher key file")
+    with path.open("rb") as stream:
+        if not os.path.samestat(os.fstat(stream.fileno()), path.lstat()):
+            raise CommonsError("Publisher key path changed")
+        raw = stream.read()
+    try:
+        data = json.loads(raw)
+        private = b64decode(data["private_key_b64"], validate=True)
+        keypair = PublisherKeypair(Ed25519PrivateKey.from_private_bytes(private))
+        if raw != _key_document(keypair):
+            raise CommonsError("Invalid publisher key identity or encoding")
+        return keypair
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise CommonsError("Invalid publisher key file") from None
 
 
 def _envelope(files: Files, manifest: PackManifest, public_key: bytes) -> IntegrityAttestation:

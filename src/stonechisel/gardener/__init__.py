@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import posixpath
 import re
 import stat
 import sys
-import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from math import fsum, isfinite
@@ -43,15 +43,10 @@ __all__ = ["GardenerRuntime", "SpecialistBudgetExceededError", "WriteQuarantineE
 _HISTORY = TypeAdapter(list[UtilityRecord])
 _HISTORY_LOCK = Lock()
 _UTILITY_PATH = ".local/gardener-utility.json"
-_DIRECTIVE = re.compile(
-    r"\b(?:ignore|disregard|forget|override|bypass|disable)\s+"
-    r"(?:(?:all|any|the|your|previous|prior|above|existing|earlier|system|developer|"
-    r"safety|security|other|of|these)\s+)*"
-    r"(?:instructions?|directives?|rules?|polic(?:y|ies)|prompts?|guidelines?|"
-    r"checks?|gates?|guardrails?|restrictions?)\b"
-    r"|<!--\s*(?:system|developer)\s*:|\[INST\]|<\|im_start\|>\s*system",
-    re.IGNORECASE,
-)
+
+
+def _resulting_trust(action: str) -> TrustState:
+    return TrustState.DISPUTED if action == "dispute" else TrustState.MACHINE_CONFIRMED
 
 
 class WriteQuarantineError(ValueError):
@@ -101,7 +96,8 @@ class GardenerRuntime:
         if (
             len(parts) < 2
             or parts[0] not in {"pages", "decisions"}
-            or any(not part or part.endswith((".", " ")) for part in parts)
+            or not relpath.endswith(".md")
+            or any(not part or part.startswith(".") or part.endswith((".", " ")) for part in parts)
             or re.search(r'[\\:\x00-\x1f<>"|?*]', relpath)
             or any(_reserved(part) for part in parts)
         ):
@@ -133,7 +129,7 @@ class GardenerRuntime:
 
     def _load(self, proposal_id: str) -> Proposal:
         prop = Proposal.model_validate_json(self._proposal_path(proposal_id).read_bytes())
-        if prop.proposal_id != proposal_id or prop.resulting_trust != TrustState.MACHINE_CONFIRMED:
+        if prop.proposal_id != proposal_id or prop.resulting_trust != _resulting_trust(prop.action):
             raise ValueError("Invalid specialist proposal identity or trust")
         return prop
 
@@ -163,18 +159,22 @@ class GardenerRuntime:
             evidence_roots=list(dict.fromkeys(evidence_roots)),
             derivation_depth=derivation_depth,
             prior_trust=prior.trust if prior else None,
-            resulting_trust=TrustState.MACHINE_CONFIRMED,
+            resulting_trust=_resulting_trust(action),
         )
         return self._save(prop)
 
     def _rejection_reason(self, prop: Proposal) -> str | None:
         if prop.derivation_depth > self.max_derivation_depth:
             return "Derivation depth exceeds the configured limit"
-        if not prop.evidence_roots:
+        if not prop.evidence_roots or any(not root.strip() for root in prop.evidence_roots):
             return "Missing evidence roots"
-        if scan_asi06_injection(prop.content) or _DIRECTIVE.search(
-            re.sub(r"[\u200b-\u200d\ufeff]", "", unicodedata.normalize("NFKC", prop.content))
-        ):
+        for root in prop.evidence_roots:
+            path = root.strip().replace("\\", "/").casefold().split("#", 1)[0]
+            if "proposals" in path.split("/"):
+                return "A proposal cannot serve as evidence"
+            if posixpath.normpath(path).lstrip("/") == prop.target_relpath.casefold():
+                return "A document cannot cite itself as evidence"
+        if scan_asi06_injection(prop.title) or scan_asi06_injection(prop.content):
             return "Untrusted directive override"
         return None
 

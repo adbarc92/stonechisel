@@ -1,15 +1,17 @@
 """Local reference checks for Markdown bodies."""
 
 import re
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from pathlib import Path, PureWindowsPath
 from urllib.parse import unquote
 
-from stonechisel.models import CheckFinding, KnowledgeObject
+from stonechisel.models import CheckFinding
+from stonechisel.store import _iter_markdown_files
 
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)")
 _REFERENCE = re.compile(
-    r"`(?P<code>[^`]+)`|"
+    r"(?P<ticks>`+)(?P<code>.+?)(?P=ticks)(?!`)|"
+    r"\[\[(?P<wiki>[^\[\]\n|]+)(?:\|[^\[\]\n]*)?\]\]|"
     r"\[[^\[\]\n]*\]\(\s*(?P<link><[^>]+>|(?:[^\s()]|\([^()]*\))+)"
     r"""(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*\)"""
 )
@@ -53,21 +55,44 @@ def _local_link(link: str) -> str | None:
     return unquote(target)
 
 
-def check_references(root: Path, doc: KnowledgeObject) -> Iterator[CheckFinding]:
-    """Translate body-relative references to file lines only for documents with findings."""
-    findings = list(_body_findings(root, doc))
-    if findings and doc.abs_path is not None:
-        offset = doc.abs_path.read_bytes().count(b"\n") - doc.body.count("\n")
-        for finding in findings:
-            finding.line += offset
-    yield from findings
+def markdown_targets(root: Path, paths: list[Path] | None = None) -> set[str]:
+    """Index repository paths and bare note names once, including non-store Markdown."""
+    if paths is None:
+        paths = _iter_markdown_files(root, in_place=True)
+    return {
+        key.casefold()
+        for path in paths
+        for key in (path.stem, path.relative_to(root).with_suffix("").as_posix())
+    }
 
 
-def _body_findings(root: Path, doc: KnowledgeObject) -> Iterator[CheckFinding]:
-    base = (root / doc.relpath).parent
-    for number, line in _prose(doc.body):
+def check_references(
+    root: Path, relpath: str, body: str, targets: Collection[str], offset: int
+) -> Iterator[CheckFinding]:
+    """Check prose references, accounting for frontmatter in reported line numbers."""
+    base = (root / relpath).parent
+    for number, line in _prose(body):
         for match in _REFERENCE.finditer(line):
-            if link := match["link"]:
+            if wiki := match["wiki"]:
+                note = unquote(wiki.split("#", 1)[0].strip()).replace("\\", "/")
+                if not note:
+                    continue
+                key = note.casefold().removesuffix(".md")
+                if key in targets:
+                    continue
+                local = repo_path(root, note, base=base)
+                if local is not None:
+                    relative = local.relative_to(root).as_posix().casefold()
+                    if relative.removesuffix(".md") in targets:
+                        continue
+                yield CheckFinding(
+                    kind="broken-link",
+                    file=relpath,
+                    line=number + offset,
+                    ref=note,
+                    message=f"Missing wikilink target: {note}",
+                )
+            elif link := match["link"]:
                 ref = _local_link(link)
                 if ref is None:
                     continue
@@ -75,8 +100,8 @@ def _body_findings(root: Path, doc: KnowledgeObject) -> Iterator[CheckFinding]:
                 if target is None or not target.exists():
                     yield CheckFinding(
                         kind="broken-link",
-                        file=doc.relpath,
-                        line=number,
+                        file=relpath,
+                        line=number + offset,
                         ref=link,
                         message=f"Missing local link target: {ref}",
                     )
@@ -92,8 +117,8 @@ def _body_findings(root: Path, doc: KnowledgeObject) -> Iterator[CheckFinding]:
                 if target is None or not target.exists():
                     yield CheckFinding(
                         kind="dead-path",
-                        file=doc.relpath,
-                        line=number,
+                        file=relpath,
+                        line=number + offset,
                         ref=code,
                         message=f"Missing repository path: {code}",
                     )

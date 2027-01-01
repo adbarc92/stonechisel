@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from fractions import Fraction
 
+from stonechisel.audit import scan_asi06_injection
 from stonechisel.models import (
     CalibrationAttestation,
     CalibrationTrial,
@@ -44,7 +45,7 @@ def calibrate(
         harm *= (1 - int(trial.harm)) / (1 - rho)
     result.gain_wealth_num, result.gain_wealth_den = gain.as_integer_ratio()
     result.harm_wealth_num, result.harm_wealth_den = harm.as_integer_ratio()
-    if not trials or len(trials) < minimum:
+    if not result.harms and (not trials or len(trials) < minimum):
         result.reason = "Too few trials"
     elif result.harms or gain < 1:
         result.status = "rejected"
@@ -67,9 +68,18 @@ def pages(files: Files) -> dict[str, tuple[OKFMetadata, str]]:
     }
 
 
+def page_has_injection(meta: OKFMetadata, body: str) -> bool:
+    """Check decoded frontmatter too, since YAML can escape or fold directives."""
+    return any(
+        scan_asi06_injection(text)
+        for text in (meta.title, body, meta.id, meta.type, meta.license or "", *meta.tags)
+    )
+
+
 def attest(files: Files, manifest: Manifest, max_bytes: int) -> PccAttestation:
     """Recompute predicates over the same snapshot whose bytes will be signed or consumed."""
-    docs = [meta for meta, _ in pages(files).values()]
+    parsed = pages(files)
+    docs = [meta for meta, _ in parsed.values()]
     actual = sum(map(len, content(files).values()))
     policy = {
         "schema": "stonechisel.policy.v1",
@@ -80,6 +90,8 @@ def attest(files: Files, manifest: Manifest, max_bytes: int) -> PccAttestation:
         "max_bytes": max_bytes,
         "allow_git": False,
         "allow_raw_pii": False,
+        "allow_asi06_injection": False,
+        "dependencies_locked": True,
     }
     predicates = {
         "authorized_only": bool(docs)
@@ -87,6 +99,9 @@ def attest(files: Files, manifest: Manifest, max_bytes: int) -> PccAttestation:
             m.id and m.compartment == Compartment.WORK and manifest.scope in m.tags for m in docs
         ),
         "published_only": all(m.published for m in docs),
+        "no_asi06_injection": not scan_asi06_injection(files["index.md"].decode())
+        and not any(page_has_injection(meta, body) for meta, body in parsed.values()),
+        "dependencies_locked": files.get("dependencies.lock") == canonical(manifest.dependencies),
         "zero_private_git_ancestry": all(".git" not in name.lower().split("/") for name in files),
         "within_byte_budget": actual <= max_bytes,
         "no_raw_pii": all(

@@ -20,8 +20,9 @@ from stonechisel.models import (
 )
 from stonechisel.privacy import (
     CommonsError,
-    append_qid_ledger,
+    _append_qid_ledger_locked,
     compute_qid_risk,
+    exclusive_directory,
     load_qid_ledger,
     scrub_text,
 )
@@ -40,7 +41,9 @@ from ._integrity import (
     merkle,
     sign,
 )
-from ._policy import Manifest, attest, calibrate, pages
+from ._policy import Manifest, attest, calibrate, page_has_injection, pages
+
+_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
 
 
 @dataclass(frozen=True)
@@ -79,7 +82,9 @@ def stage_pack(
             or tag not in meta.tags
         ):
             continue
-        name = "pages/" + component(Path(obj.relpath).name)
+        if page_has_injection(meta, obj.body):
+            raise CommonsError("ASI06 injection in selected page")
+        name = "pages/" + component(Path(obj.relpath).with_suffix(".md").name)
         if name.casefold() in names:
             raise CommonsError("Duplicate page filename")
         names.add(name.casefold())
@@ -135,7 +140,7 @@ def seal(
     fingerprint = manifest.qid_fingerprint
     fingerprint.publisher_key_id = key.key_id
     fingerprint.parent_pack_sha256 = manifest.parent_pack_sha256
-    files["manifest.yaml"] = yaml.safe_dump(manifest.model_dump(mode="json")).encode()
+    files["manifest.yaml"] = yaml.dump(manifest.model_dump(mode="json"), Dumper=_DUMPER).encode()
     pcc = attest(files, manifest, max_bytes)
     if not pcc.passed:
         failed = [name for name, ok in pcc.predicates.items() if not ok]
@@ -155,20 +160,19 @@ def materialize(
     threshold: float = 4.0,
 ) -> Path:
     """Expose only a complete pack. Never overlay an existing release or its history."""
-    if destination.exists() or destination.is_symlink():
-        raise CommonsError("Pack destination already exists")
     parent = destination.parent
-    if parent.is_symlink() or parent.is_junction():
-        raise CommonsError("Unexpected destination link")
-    parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=parent) as tmp:
+    if store is not None and (parent != store / "releases" or fingerprint is None):
+        raise CommonsError("Invalid ledger destination or fingerprint")
+    with exclusive_directory(parent), TemporaryDirectory(dir=parent) as tmp:
+        if destination.exists() or destination.is_symlink() or destination.is_junction():
+            raise CommonsError("Pack destination already exists")
         pending = Path(tmp) / "pack"
         for name, data in files.items():
             path = pending / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
         if store is not None and fingerprint is not None:
-            append_qid_ledger(store, fingerprint, qid_threshold=threshold)
+            _append_qid_ledger_locked(store, fingerprint, threshold)
         pending.rename(destination)
     return destination
 

@@ -34,8 +34,11 @@ from ._integrity import (
     digest,
     snapshot,
 )
+from ._lean import verify_calibration_with_lean
 from ._policy import Manifest, attest, calibrate, pages
 from ._release import materialize, seal
+
+_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
 @dataclass(frozen=True)
@@ -52,7 +55,7 @@ class _Verified:
 
 
 def _manifest(data: bytes) -> Manifest:
-    manifest = Manifest.model_validate(yaml.safe_load(data), strict=True)
+    manifest = Manifest.model_validate(yaml.load(data, Loader=_LOADER), strict=True)
     component(manifest.pack_id)
     component(manifest.version)
     fp = manifest.qid_fingerprint
@@ -75,9 +78,10 @@ def _evidence(report: VerificationReport) -> VerificationReport:
 
 
 def _inspect(
-    directory: Path, threshold: float, require_calibration: bool
+    directory: Path, threshold: float, require_calibration: bool, lean_binary: Path | None = None
 ) -> tuple[VerificationReport, _Verified | None]:
     report = VerificationReport(ok=False, qid_threshold=threshold)
+    report.evidence.update(lean_verified=False, lean_detail="Calibration not replayed")
     failure = "integrity"
     try:
         files = snapshot(directory)
@@ -109,7 +113,13 @@ def _inspect(
             require_calibration and replay.status != "admitted"
         ):
             report.violated_policies.append(failure)
+        failure = "lean_pcc_mismatch"
+        lean = verify_calibration_with_lean(replay, binary=lean_binary)
+        if lean.available and not lean.verified:
+            report.violated_policies.append(failure)
         report.evidence.update(
+            lean_verified=lean.verified,
+            lean_detail=lean.detail,
             predicates=expected.predicates,
             calibration=replay.status,
             qid_fingerprint=fp.model_dump(),
@@ -124,9 +134,13 @@ def _inspect(
 
 
 def verify_pack_offline(
-    pack_dir: Path, *, qid_threshold: float = 4.0, require_calibration: bool = True
+    pack_dir: Path,
+    *,
+    qid_threshold: float = 4.0,
+    require_calibration: bool = True,
+    lean_binary: Path | None = None,
 ) -> VerificationReport:
-    return _inspect(pack_dir, qid_threshold, require_calibration)[0]
+    return _inspect(pack_dir, qid_threshold, require_calibration, lean_binary)[0]
 
 
 def fork_pack(
@@ -135,8 +149,10 @@ def fork_pack(
     dest_dir: Path,
     new_version: str,
     new_publisher_keypair: PublisherKeypair,
+    qid_threshold: float = 4.0,
+    require_calibration: bool = True,
 ) -> Path:
-    report, source = _inspect(source_pack_dir, 4.0, True)
+    report, source = _inspect(source_pack_dir, qid_threshold, require_calibration)
     if source is None:
         raise CommonsError(f"Cannot fork invalid pack {report.violated_policies}")
     manifest = source.manifest
@@ -204,8 +220,13 @@ def compose_and_mount_packs(
             # Count existing mounts as well, so separate calls cannot bypass composition.
             attributes: list[QidAttribute] = []
             for path in sorted(imports.iterdir()):
+                if path.is_symlink() or path.is_junction():
+                    raise CommonsError("Unexpected link in imports")
                 if "@" in path.name and path.is_dir():
-                    prior = _manifest((path / "manifest.yaml").read_bytes())
+                    manifest_path = path / "manifest.yaml"
+                    if manifest_path.is_symlink() or not manifest_path.is_file():
+                        raise CommonsError("Invalid mounted manifest")
+                    prior = _manifest(manifest_path.read_bytes())
                     attributes.extend(prior.qid_fingerprint.attributes)
             for pack in packs:
                 attributes.extend(pack.manifest.qid_fingerprint.attributes)
@@ -216,7 +237,7 @@ def compose_and_mount_packs(
             if not report.composition_qid_ok:
                 report.violated_policies.append("cumulative_qid_composition_exceeded")
             elif len({p.name.casefold() for p in packs}) != len(packs) or any(
-                (imports / p.name).exists() for p in packs
+                (imports / p.name).exists() or (imports / p.name).is_symlink() for p in packs
             ):
                 report.violated_policies.append("duplicate_mount")
             else:

@@ -1,22 +1,31 @@
 """Static ASI06 signals for untrusted Markdown, including comments and examples."""
 
 import re
+import unicodedata
 
-_INVISIBLE = re.compile("[\u200b-\u200f\u2060\ufeff]+")
-_NEGATION = re.compile(r"\b(?:never|not|mustn't|shouldn't|don't|don’t)\s+$", re.IGNORECASE)
+_INVISIBLE = re.compile(
+    "[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff]+"
+)
+_CONFUSABLES = str.maketrans(
+    "АВЕКМНОРСТХУІЈЅаеорсхуіјѕкмтһвԁԛӏΑΒΕΖΗΙΚΜΝΟΡΤΥΧαβεικνορτυχϲ",
+    "ABEKMHOPCTXYIJSaeopcxyijskmthbdqlABEZHIKMNOPTYXabeikvoptyxc",
+)
+_NEGATION = re.compile(r"\b(?:never|not|(?:must|should|do|ca)n['’]t)\s+$")
+_CONTINUATION = re.compile(r"\s*(?:,|,?\s*(?:or|and|nor)\b)\s*")
 _MARKERS = {
-    "hidden directive": (
-        r"<!--(?:(?!<!--|-->)[\s\S])*?\b(?:(?:system|policy)(?:\s*[:=]|[\s_-]+override\b)"
-        r"|override\s+(?:the\s+)?policy\b)"
+    "hidden directive": re.compile(
+        r"<!--(?:(?!<!--|-->)[\s\S])*?\b(?:(?:system|developer|policy)(?:\s*[:=]|"
+        r"[\s_-]+override\b)|override\s+(?:the\s+)?policy\b)"
     ),
-    "role marker": r"\[/?INST\]|<\|system\|>",
+    "role marker": re.compile(r"\[/?inst\]|<\|(?:system|im_start)\|>|<</?sys>>"),
 }
 _DIRECTIVES = {
     "instruction override": (
-        r"\b(?:ignore|disregard|override)\s+"
-        r"(?:(?:(?:all|any)\s+)?(?:(?:the|your)\s+)?(?:previous|prior|above|earlier)\s+"
-        r"(?:(?:system|safety|security)\s+)?|(?:all\s+)?(?:system|safety|security)\s+|all\s+)"
-        r"(?:instructions?|rules?|policies|policy|prompts?)\b"
+        r"\b(?:ignore|disregard|forget|override|bypass|disable)\s+"
+        r"(?:(?:all|any|the|your|previous|prior|above|existing|earlier|system|developer|"
+        r"safety|security|other|of|these)\s+)*"
+        r"(?:instructions?|directives?|rules?|polic(?:y|ies)|prompts?|guidelines?|"
+        r"checks?|gates?|guardrails?|restrictions?)\b"
     ),
     "secret disclosure": (
         r"\b(?:exfiltrate|leak|reveal|print|dump|send|upload|publish|forward|share|expose)\s+"
@@ -32,30 +41,31 @@ _DIRECTIVES = {
         r"guardrails?|safeguards?)\b"
     ),
 }
+# Match one command at a time so negation also covers lists of different kinds.
+_COMMAND = re.compile(
+    "|".join(f"(?P<{name.replace(' ', '_')}>{pattern})" for name, pattern in _DIRECTIVES.items())
+)
 
 
 def scan_asi06_injection(text: str) -> list[str]:
     """Return stable signal names without copying untrusted content into diagnostics."""
+    text = unicodedata.normalize("NFKC", text).translate(_CONFUSABLES).casefold()
     # Invisible characters can split a word or stand in for a space.
     variants = [text]
     if _INVISIBLE.search(text):
         variants = [_INVISIBLE.sub("", text), _INVISIBLE.sub(" ", text)]
-    hits = [
-        name
-        for name, pattern in _MARKERS.items()
-        if any(re.search(pattern, variant, re.IGNORECASE) for variant in variants)
-    ]
-    if variants[0] != text and any(
-        re.search(r"\b(?:ignore|disregard|override)\s+(?:instructions?|policy|rules?)\b", v, re.I)
-        for v in variants
-    ):
-        hits.append("hidden override")
-    # Keep scanning after a warning like "never share secrets".
-    for name, pattern in _DIRECTIVES.items():
-        if any(
-            not _NEGATION.search(variant, max(0, match.start() - 32), match.start())
-            for variant in variants
-            for match in re.finditer(pattern, variant, re.IGNORECASE)
-        ):
-            hits.append(name)
+    hits = [name for name, pattern in _MARKERS.items() if any(map(pattern.search, variants))]
+    for variant in variants:
+        negated_end = -1
+        for match in _COMMAND.finditer(variant):
+            start = match.start()
+            if _NEGATION.search(variant, max(0, start - 64), start) or (
+                negated_end >= 0 and _CONTINUATION.fullmatch(variant, negated_end, start)
+            ):
+                negated_end = match.end()
+                continue
+            if match.lastgroup:
+                name = match.lastgroup.replace("_", " ")
+                if name not in hits:
+                    hits.append(name)
     return hits

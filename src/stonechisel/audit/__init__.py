@@ -6,11 +6,13 @@ import re
 from datetime import date
 from pathlib import Path
 
-from stonechisel.models import CheckFinding, CheckReport, CodeAnchor
-from stonechisel.store import load_all_objects
+import yaml
+
+from stonechisel.models import CheckFinding, CheckReport, CodeAnchor, Compartment
+from stonechisel.store import _iter_markdown_files, parse_okf_document, resolve_layout
 
 from ._injection import scan_asi06_injection
-from ._markdown import check_references, repo_path
+from ._markdown import check_references, markdown_targets, repo_path
 
 __all__ = ["run_check", "scan_asi06_injection"]
 
@@ -28,7 +30,16 @@ def _has_symbol(path: Path, source: bytes, symbol: str) -> bool:
         pattern = rf"(?<!\w){re.escape(symbol)}(?!\w)"
         return re.search(pattern, source.decode("utf-8", errors="replace")) is not None
 
-    for node in ast.walk(ast.parse(source)):
+    tree = ast.parse(source)
+    if "." in symbol:
+        owner, method = symbol.split(".", 1)
+        return any(
+            isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and member.name == method
+            for cls in ast.walk(tree)
+            if isinstance(cls, ast.ClassDef) and cls.name == owner
+            for member in cls.body
+        )
+    for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             if node.name == symbol:
                 return True
@@ -82,25 +93,43 @@ def run_check(root: Path, *, today: str | None = None) -> CheckReport:
     """Check each active document once, including root CLAUDE.md and AGENTS.md."""
     root = root.resolve()
     as_of = date.fromisoformat(today) if today is not None else date.today()
-    objects = load_all_objects(root)
-    report = CheckReport(root=str(root), today=as_of.isoformat(), docs_checked=len(objects))
-    for doc in objects:
-        stale_after = doc.metadata.stale_after
-        if stale_after is not None and (finding := _check_date(doc.relpath, stale_after, as_of)):
+    layout = resolve_layout(root)
+    paths = _iter_markdown_files(root, in_place=layout.in_place)
+    default = Compartment.WORK if layout.in_place else Compartment.UNCLASSIFIED
+    report = CheckReport(root=str(root), today=as_of.isoformat(), docs_checked=len(paths))
+    targets: set[str] | None = None
+    for path in paths:
+        relpath = path.relative_to(root).as_posix()
+        raw = path.read_bytes()
+        try:
+            metadata, body = parse_okf_document(
+                raw.decode("utf-8", errors="replace"),
+                fallback_id=path.stem,
+                default_compartment=default,
+            )
+        except (yaml.YAMLError, ValueError, TypeError, RecursionError, OverflowError):
+            report.findings.append(
+                CheckFinding(kind="schema-error", file=relpath, message="Invalid OKF frontmatter")
+            )
+            continue
+        stale_after = metadata.stale_after
+        if stale_after is not None and (finding := _check_date(relpath, stale_after, as_of)):
             report.findings.append(finding)
-        for anchor in doc.metadata.code_anchors:
+        for anchor in metadata.code_anchors:
             if error := _anchor_error(root, anchor):
                 report.findings.append(
-                    CheckFinding(
-                        kind="code-drift", file=doc.relpath, ref=anchor.path, message=error
-                    )
+                    CheckFinding(kind="code-drift", file=relpath, ref=anchor.path, message=error)
                 )
-        report.findings.extend(check_references(root, doc))
-        for signal in scan_asi06_injection(doc.body):
+        if targets is None and "[[" in body:
+            targets = markdown_targets(root, paths if layout.in_place else None)
+        offset = raw.count(b"\n") - body.count("\n")
+        report.findings.extend(check_references(root, relpath, body, targets or (), offset))
+        signals = scan_asi06_injection(metadata.title) + scan_asi06_injection(body)
+        for signal in dict.fromkeys(signals):
             report.findings.append(
                 CheckFinding(
                     kind="asi06-injection",
-                    file=doc.relpath,
+                    file=relpath,
                     ref=signal,
                     message=f"Possible ASI06 injection ({signal})",
                 )

@@ -1,1 +1,222 @@
-"""Stone Chisel subsystem."""
+"""Quarantined specialist proposals and per-specialist utility budgets."""
+
+from __future__ import annotations
+
+import re
+import stat
+import sys
+import unicodedata
+from collections.abc import Iterator
+from contextlib import contextmanager
+from math import fsum, isfinite
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Lock
+from typing import Literal
+from uuid import uuid4
+
+from pydantic import TypeAdapter
+
+from stonechisel.models import (
+    Compartment,
+    OKFMetadata,
+    Proposal,
+    ProposalState,
+    SpecialistRole,
+    TrustState,
+    UtilityRecord,
+)
+from stonechisel.store import parse_okf_document, resolve_layout, write_okf_document
+
+if sys.version_info >= (3, 13):
+    from ntpath import isreserved as _reserved
+else:
+    from pathlib import PureWindowsPath
+
+    def _reserved(part: str) -> bool:
+        return PureWindowsPath(part).is_reserved()
+
+
+__all__ = ["GardenerRuntime", "SpecialistBudgetExceededError", "WriteQuarantineError"]
+
+_HISTORY = TypeAdapter(list[UtilityRecord])
+_HISTORY_LOCK = Lock()
+_UTILITY_PATH = ".local/gardener-utility.json"
+_DIRECTIVE = re.compile(
+    r"\b(?:ignore|disregard|forget|override|bypass|disable)\s+"
+    r"(?:(?:all|any|the|your|previous|prior|above|existing|earlier|system|developer|"
+    r"safety|security|other|of|these)\s+)*"
+    r"(?:instructions?|directives?|rules?|polic(?:y|ies)|prompts?|guidelines?|"
+    r"checks?|gates?|guardrails?|restrictions?)\b"
+    r"|<!--\s*(?:system|developer)\s*:|\[INST\]|<\|im_start\|>\s*system",
+    re.IGNORECASE,
+)
+
+
+class WriteQuarantineError(ValueError):
+    """A path would violate the gardener's write quarantine."""
+
+
+class SpecialistBudgetExceededError(RuntimeError):
+    """A specialist with negative cumulative utility requested scheduled work."""
+
+
+@contextmanager
+def _atomic_destination(path: Path) -> Iterator[Path]:
+    # Isolate even the OKF writer's intermediate file from pre-existing links.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as staging:
+        temporary = Path(staging) / "document"
+        yield temporary
+        temporary.replace(path)
+
+
+class GardenerRuntime:
+    """Keep proposed edits separate from store documents until explicit approval."""
+
+    def __init__(self, root: Path, *, max_derivation_depth: int = 2) -> None:
+        self.root = root.absolute()
+        self.max_derivation_depth = max_derivation_depth
+
+    def _file(self, relpath: str) -> Path:
+        """Check every existing component, including dangling links and junctions."""
+        path = self.root
+        if path.is_symlink() or path.is_junction():
+            raise WriteQuarantineError(f"Linked store root: {path}")
+        parts = relpath.split("/")
+        for index, part in enumerate(parts):
+            path = path / part
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            expected = stat.S_ISREG if index == len(parts) - 1 else stat.S_ISDIR
+            if not expected(info.st_mode) or path.is_junction():
+                raise WriteQuarantineError(f"Unsafe store path: {relpath}")
+        return path
+
+    def _target(self, relpath: str) -> Path:
+        parts = relpath.split("/")
+        if (
+            len(parts) < 2
+            or parts[0] not in {"pages", "decisions"}
+            or any(not part or part.endswith((".", " ")) for part in parts)
+            or re.search(r'[\\:\x00-\x1f<>"|?*]', relpath)
+            or any(_reserved(part) for part in parts)
+        ):
+            raise WriteQuarantineError(f"Invalid specialist target: {relpath!r}")
+        return self._file(relpath)
+
+    def _metadata(self, path: Path) -> OKFMetadata | None:
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        # Match the store's identity for Markdown without explicit frontmatter.
+        relpath = path.relative_to(self.root).as_posix()
+        fallback = re.sub(r"[^a-zA-Z0-9._-]+", "-", relpath.removesuffix(".md")).strip("-")
+        in_place = resolve_layout(self.root).in_place
+        default = Compartment.WORK if in_place else Compartment.UNCLASSIFIED
+        metadata, _ = parse_okf_document(raw, fallback_id=fallback, default_compartment=default)
+        return metadata
+
+    def _proposal_path(self, proposal_id: str) -> Path:
+        if not re.fullmatch(r"[0-9a-f]{32}", proposal_id):
+            raise WriteQuarantineError("Invalid proposal ID")
+        return self._file(f"proposals/{proposal_id}.json")
+
+    def _save(self, prop: Proposal) -> Proposal:
+        with _atomic_destination(self._proposal_path(prop.proposal_id)) as temp:
+            temp.write_text(prop.model_dump_json(indent=2), encoding="utf-8")
+        return prop
+
+    def _load(self, proposal_id: str) -> Proposal:
+        prop = Proposal.model_validate_json(self._proposal_path(proposal_id).read_bytes())
+        if prop.proposal_id != proposal_id or prop.resulting_trust != TrustState.MACHINE_CONFIRMED:
+            raise ValueError("Invalid specialist proposal identity or trust")
+        return prop
+
+    def propose(
+        self,
+        *,
+        specialist: SpecialistRole,
+        target_relpath: str,
+        action: Literal["create", "update", "deprecate", "dispute", "harvest"],
+        title: str,
+        content: str,
+        evidence_roots: list[str],
+        derivation_depth: int = 1,
+        enforce_budget: bool = False,
+    ) -> Proposal:
+        if enforce_budget and not self.has_budget(specialist):
+            raise SpecialistBudgetExceededError(f"No remaining budget for {specialist}")
+        prior = self._metadata(self._target(target_relpath))
+        prop = Proposal(
+            proposal_id=uuid4().hex,
+            specialist=specialist,
+            target_relpath=target_relpath,
+            action=action,
+            state=ProposalState.QUARANTINED,
+            title=title,
+            content=content,
+            evidence_roots=list(dict.fromkeys(evidence_roots)),
+            derivation_depth=derivation_depth,
+            prior_trust=prior.trust if prior else None,
+            resulting_trust=TrustState.MACHINE_CONFIRMED,
+        )
+        return self._save(prop)
+
+    def _rejection_reason(self, prop: Proposal) -> str | None:
+        if prop.derivation_depth > self.max_derivation_depth:
+            return "Derivation depth exceeds the configured limit"
+        if not prop.evidence_roots:
+            return "Missing evidence roots"
+        content = unicodedata.normalize("NFKC", prop.content)
+        if _DIRECTIVE.search(re.sub(r"[\u200b-\u200d\ufeff]", "", content)):
+            return "Untrusted directive override"
+        return None
+
+    def validate_proposal(self, proposal_id: str) -> Proposal:
+        prop = self._load(proposal_id)
+        if prop.state != ProposalState.QUARANTINED:
+            return prop
+        self._target(prop.target_relpath)
+        prop.rejection_reason = self._rejection_reason(prop)
+        prop.state = ProposalState.REJECTED if prop.rejection_reason else ProposalState.VALIDATED
+        return self._save(prop)
+
+    def approve_proposal(self, proposal_id: str, *, approver: str) -> Proposal:
+        prop = self._load(proposal_id)
+        if prop.state != ProposalState.VALIDATED:
+            raise ValueError("Approval requires a validated proposal")
+        if reason := self._rejection_reason(prop):
+            raise ValueError(reason)
+        target = self._target(prop.target_relpath)
+        metadata = self._metadata(target) or OKFMetadata(id=uuid4().hex)
+        metadata.title = prop.title
+        metadata.trust = prop.resulting_trust
+        metadata.sources = prop.evidence_roots
+        metadata.derivation_depth = prop.derivation_depth
+        with _atomic_destination(target) as temp:
+            write_okf_document(temp, metadata, prop.content)
+        prop.state = ProposalState.APPROVED
+        return self._save(prop)
+
+    def _history(self) -> list[UtilityRecord]:
+        path = self._file(_UTILITY_PATH)
+        try:
+            return _HISTORY.validate_json(path.read_bytes())
+        except FileNotFoundError:
+            return []
+
+    def record_utility(self, record: UtilityRecord) -> None:
+        if not isfinite(record.net_utility):
+            raise ValueError("Utility must be finite")
+        with _HISTORY_LOCK:
+            history = self._history()
+            history.append(record)
+            with _atomic_destination(self._file(_UTILITY_PATH)) as temp:
+                temp.write_bytes(_HISTORY.dump_json(history, indent=2))
+
+    def has_budget(self, specialist: SpecialistRole) -> bool:
+        return fsum(r.net_utility for r in self._history() if r.specialist == specialist) >= 0

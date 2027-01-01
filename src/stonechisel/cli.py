@@ -1,46 +1,133 @@
-"""Stone Chisel CLI — minimal, sharp surface for living context and verified Common Context."""
+"""Stone Chisel CLI — sharp, complete surface for sovereign context and verified Common Context."""
 
 from __future__ import annotations
 
 import json
 import tempfile
+import tomllib
+from collections import Counter
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 
 import typer
+from pydantic import TypeAdapter
 
 from stonechisel import __version__
 from stonechisel.audit import run_check
 from stonechisel.clarity import ProgressiveClarityEngine
 from stonechisel.commons import (
+    CommonsError,
+    QidLedgerCorruptError,
     compose_and_mount_packs,
+    find_pcc_check_binary,
     fork_pack,
     generate_publisher_keypair,
+    load_publisher_keypair,
     publish_pack,
+    save_publisher_keypair,
     stage_pack,
     verify_pack_offline,
 )
-from stonechisel.gardener import GardenerRuntime
+from stonechisel.gardener import (
+    GardenerRuntime,
+    SpecialistBudgetExceededError,
+    WriteQuarantineError,
+)
 from stonechisel.mcp import run_mcp_stdio
 from stonechisel.models import (
     CalibrationTrial,
     Compartment,
     OKFMetadata,
+    OnboardSourceKind,
     QidAttribute,
     SpecialistRole,
+    StoreStatusReport,
     TrustState,
 )
-from stonechisel.store import init_store, write_okf_document
+from stonechisel.onboard import apply_onboard, ingest_path, plan_onboard
+from stonechisel.privacy import compute_qid_risk, load_qid_ledger
+from stonechisel.store import (
+    init_store,
+    load_all_objects_resilient,
+    resolve_layout,
+    write_okf_document,
+)
 
 app = typer.Typer(
     name="stonechisel",
     help=(
         "Carve living truth out of noise: sovereign OKF context store, quarantined gardeners, "
-        "Progressive Clarity MCP, and verified Common Context Packs."
+        "Progressive Clarity MCP, read-only existing-store onboarding, and verified Common Context."
     ),
     no_args_is_help=True,
     add_completion=False,
 )
+keys_app = typer.Typer(help="Manage Ed25519 publisher keypairs.")
+app.add_typer(keys_app, name="keys")
+
+_TRIALS_ADAPTER = TypeAdapter(list[CalibrationTrial])
+_QID_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "role",
+        "region",
+        "tenure",
+        "stack",
+        "organization",
+        "employer",
+        "date_narrow",
+        "rare_identifier",
+        "email_or_handle",
+        "path_leak",
+    }
+)
+
+
+def _parse_qid_specs(specs: list[str]) -> list[QidAttribute]:
+    attrs: list[QidAttribute] = []
+    for raw in specs:
+        if "=" not in raw:
+            raise typer.BadParameter(f"Expected category=value[:weight], got {raw!r}")
+        cat, rest = raw.split("=", 1)
+        cat = cat.strip().lower()
+        if cat not in _QID_CATEGORIES:
+            raise typer.BadParameter(f"Unknown QID category {cat!r}")
+        weight = 1.0
+        val = rest
+        if ":" in rest:
+            candidate_val, candidate_w = rest.rsplit(":", 1)
+            try:
+                weight = float(candidate_w)
+                val = candidate_val
+            except ValueError:
+                val = rest
+        attrs.append(
+            QidAttribute(
+                category=cast(
+                    Literal[
+                        "role",
+                        "region",
+                        "tenure",
+                        "stack",
+                        "organization",
+                        "employer",
+                        "date_narrow",
+                        "rare_identifier",
+                        "email_or_handle",
+                        "path_leak",
+                    ],
+                    cat,
+                ),
+                value=val.strip(),
+                weight=weight,
+            )
+        )
+    return attrs
+
+
+def _load_trials(trials_file: Path | None) -> list[CalibrationTrial]:
+    if trials_file is None:
+        return []
+    return _TRIALS_ADAPTER.validate_json(trials_file.read_bytes())
 
 
 @app.command()
@@ -64,6 +151,111 @@ def init(
 
 
 @app.command()
+def onboard(
+    source: Annotated[
+        Path,
+        typer.Argument(help="Existing store/vault/repo/export to inspect read-only."),
+    ],
+    dest: Annotated[
+        Path | None,
+        typer.Option("--dest", help="Disjoint destination directory for a new Stone Chisel store."),
+    ] = None,
+    source_format: Annotated[
+        OnboardSourceKind,
+        typer.Option("--format", help="Source adapter (auto, yourcontext, obsidian, ...)."),
+    ] = OnboardSourceKind.AUTO,
+    compartment: Annotated[
+        Compartment | None,
+        typer.Option("--compartment", help="Override default compartment for imported notes."),
+    ] = None,
+    apply: Annotated[
+        bool,
+        typer.Option("--apply", help="Write into --dest (default is strictly read-only dry-run)."),
+    ] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit structured JSON output.")] = False,
+) -> None:
+    """Inspect and safely onboard an existing context store without ever mutating the source."""
+    try:
+        if not apply:
+            plan = plan_onboard(source, kind=source_format, default_compartment=compartment)
+            if as_json:
+                typer.echo(plan.model_dump_json(indent=2))
+            else:
+                typer.echo(
+                    f"Dry-run onboard plan ({plan.detected_kind}, "
+                    f"recommended={plan.recommended_mode}, source_mutated=False):"
+                )
+                typer.echo(
+                    f"  items={len(plan.items)} quarantined={plan.asi06_quarantined} "
+                    f"skipped={plan.skipped_count} compartments={plan.compartment_counts}"
+                )
+                if plan.advisory:
+                    typer.echo(f"  advisory: {plan.advisory}")
+                for warning in plan.warnings[:20]:
+                    typer.echo(f"  warning: {warning}")
+            return
+
+        if dest is None:
+            raise typer.BadParameter("--dest is required when --apply is set")
+        result = apply_onboard(
+            source,
+            dest,
+            kind=source_format,
+            default_compartment=compartment,
+            dry_run=False,
+        )
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+
+    if as_json:
+        typer.echo(result.model_dump_json(indent=2))
+    else:
+        typer.echo(
+            f"Onboarded ({result.detected_kind}) into {result.dest_root} "
+            f"[written={len(result.written_files)}, "
+            f"quarantined={len(result.quarantined_proposals)}, "
+            f"source_mutated={result.source_mutated}]"
+        )
+
+
+@app.command()
+def ingest(
+    source: Annotated[Path, typer.Argument(help="File or folder to ingest read-only.")],
+    store: Annotated[Path, typer.Option("--store", help="Target Stone Chisel store root.")] = Path(
+        "."
+    ),
+    compartment: Annotated[
+        Compartment,
+        typer.Option("--compartment", help="Compartment assigned to ingested items."),
+    ] = Compartment.UNCLASSIFIED,
+    apply: Annotated[
+        bool,
+        typer.Option(
+            "--apply", help="Archive to evidence/ and stage proposals/ (default dry-run)."
+        ),
+    ] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit structured JSON output.")] = False,
+) -> None:
+    """Source-gated ingestion into evidence/ + quarantined proposals/ (never mutates source)."""
+    try:
+        result = ingest_path(store, source, compartment=compartment, dry_run=not apply)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    if as_json:
+        typer.echo(result.model_dump_json(indent=2))
+    else:
+        mode = "APPLIED" if apply else "DRY-RUN"
+        typer.echo(
+            f"ingest [{mode}] source={result.source_root} -> {result.dest_root} "
+            f"(written={len(result.written_files)}, "
+            f"quarantined={len(result.quarantined_proposals)}, "
+            f"source_mutated={result.source_mutated})"
+        )
+
+
+@app.command()
 def check(
     path: Annotated[Path, typer.Argument(help="Store or repository root to check.")] = Path("."),
     today: Annotated[
@@ -79,12 +271,91 @@ def check(
     if as_json:
         typer.echo(report.model_dump_json(indent=2))
     else:
-        status = "OK" if report.ok else f"FAIL ({len(report.findings)} findings)"
-        typer.echo(f"stonechisel check ({report.docs_checked} docs): {status}")
+        status_str = "OK" if report.ok else f"FAIL ({len(report.findings)} findings)"
+        typer.echo(f"stonechisel check ({report.docs_checked} docs): {status_str}")
         for f in report.findings:
             typer.echo(f"  [{f.kind}] {f.file}:{f.line} — {f.message}")
     if strict and not report.ok:
         raise typer.Exit(code=1)
+
+
+@app.command()
+def status(
+    path: Annotated[Path, typer.Argument(help="Store or repository root.")] = Path("."),
+    as_json: Annotated[bool, typer.Option("--json", help="Emit structured JSON report.")] = False,
+) -> None:
+    """Show read-only store health, compartments, proposals, mounted packs, QID ledger, and Lean."""
+    layout = resolve_layout(path)
+    cfg = (
+        tomllib.loads(layout.config_path.read_text(encoding="utf-8"))
+        if layout.config_path.is_file()
+        else {}
+    )
+    objs, _ = load_all_objects_resilient(layout.root)
+    comp_counts = dict(sorted(Counter(o.metadata.compartment.value for o in objs).items()))
+
+    proposals_dir = layout.root / "proposals"
+    pending = 0
+    if proposals_dir.is_dir() and not proposals_dir.is_symlink():
+        for pf in proposals_dir.glob("*.json"):
+            if pf.is_file() and not pf.is_symlink():
+                try:
+                    data = json.loads(pf.read_text(encoding="utf-8"))
+                    if data.get("state") in {"proposed", "quarantined", "validated"}:
+                        pending += 1
+                except (OSError, ValueError):
+                    pending += 1
+
+    imports_dir = layout.root / "imports"
+    mounted: list[str] = []
+    if imports_dir.is_dir() and not imports_dir.is_symlink():
+        mounted = sorted(
+            p.name
+            for p in imports_dir.iterdir()
+            if "@" in p.name and p.is_dir() and not p.is_symlink()
+        )
+
+    ledger_entries = 0
+    ledger_score = 0.0
+    ledger_ok = True
+    try:
+        entries = load_qid_ledger(layout.root)
+        ledger_entries = len(entries)
+        if entries:
+            ledger_score, _ = compute_qid_risk([a for e in entries for a in e.attributes])
+    except QidLedgerCorruptError:
+        ledger_ok = False
+
+    lean_bin = find_pcc_check_binary()
+    rep = StoreStatusReport(
+        root=str(layout.root),
+        in_place=layout.in_place,
+        turn0_broadcast=str(cfg.get("turn0_broadcast", "disabled_silent")),
+        qid_threshold=float(cfg.get("qid_threshold", 4.0)),
+        total_docs=len(objs),
+        compartment_counts=comp_counts,
+        pending_proposals=pending,
+        mounted_packs=mounted,
+        qid_ledger_entries=ledger_entries,
+        qid_ledger_score=ledger_score,
+        qid_ledger_ok=ledger_ok,
+        lean_pcc_available=lean_bin is not None,
+        lean_pcc_path=str(lean_bin) if lean_bin is not None else None,
+    )
+    if as_json:
+        typer.echo(rep.model_dump_json(indent=2))
+    else:
+        mode = "in-place" if rep.in_place else "sovereign"
+        typer.echo(f"Stone Chisel ({mode}) at {rep.root}")
+        typer.echo(f"  docs={rep.total_docs} compartments={rep.compartment_counts}")
+        typer.echo(
+            f"  proposals_pending={rep.pending_proposals} mounted_packs={len(rep.mounted_packs)}"
+        )
+        typer.echo(
+            f"  qid_ledger_ok={rep.qid_ledger_ok} entries={rep.qid_ledger_entries} "
+            f"cumulative_score={rep.qid_ledger_score:.2f}/{rep.qid_threshold:.2f}"
+        )
+        typer.echo(f"  turn0_broadcast={rep.turn0_broadcast} lean_pcc={rep.lean_pcc_available}")
 
 
 @app.command()
@@ -136,29 +407,223 @@ def tend(
     evidence: Annotated[
         list[str], typer.Option("--evidence", help="Transitive provenance evidence root.")
     ],
+    action: Annotated[
+        Literal["create", "update", "deprecate", "dispute", "harvest"],
+        typer.Option("--action", help="Gardener proposal action."),
+    ] = "update",
     specialist: Annotated[
         SpecialistRole, typer.Option("--specialist", help="Gardener specialist role.")
     ] = SpecialistRole.GROW,
     store: Annotated[Path, typer.Option("--store", help="Store root.")] = Path("."),
     validate: Annotated[
-        bool, typer.Option("--validate", help="Immediately run deterministic quarantine gate.")
+        bool, typer.Option("--validate/--no-validate", help="Run deterministic quarantine gate.")
     ] = True,
 ) -> None:
     """Stage a quarantined Gardener proposal under proposals/ (never edits approved docs)."""
     gardener = GardenerRuntime(store)
-    prop = gardener.propose(
-        specialist=specialist,
-        target_relpath=target_relpath,
-        action="update",
-        title=title,
-        content=content,
-        evidence_roots=evidence,
-    )
-    if validate:
-        prop = gardener.validate_proposal(prop.proposal_id)
+    try:
+        prop = gardener.propose(
+            specialist=specialist,
+            target_relpath=target_relpath,
+            action=action,
+            title=title,
+            content=content,
+            evidence_roots=evidence,
+        )
+        if validate:
+            prop = gardener.validate_proposal(prop.proposal_id)
+    except (WriteQuarantineError, SpecialistBudgetExceededError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
     typer.echo(prop.model_dump_json(indent=2))
     if prop.state.value == "rejected":
         raise typer.Exit(code=1)
+
+
+@app.command()
+def approve(
+    proposal_id: Annotated[str, typer.Argument(help="Validated 32-hex proposal ID to promote.")],
+    store: Annotated[Path, typer.Option("--store", help="Store root.")] = Path("."),
+    approver: Annotated[
+        str, typer.Option("--approver", help="Human approver identity.")
+    ] = "human:owner",
+) -> None:
+    """Explicitly promote a validated Gardener proposal (trust automatically downgraded)."""
+    gardener = GardenerRuntime(store)
+    try:
+        prop = gardener.approve_proposal(proposal_id, approver=approver)
+    except (WriteQuarantineError, ValueError, FileNotFoundError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(prop.model_dump_json(indent=2))
+
+
+@keys_app.command("generate")
+def keys_generate(
+    output: Annotated[Path, typer.Argument(help="Destination path for the Ed25519 key file.")],
+    overwrite: Annotated[
+        bool, typer.Option("--overwrite", help="Overwrite an existing key file.")
+    ] = False,
+) -> None:
+    """Generate and persist a new Ed25519 publisher keypair (owner-only permissions)."""
+    kp = generate_publisher_keypair()
+    try:
+        saved = save_publisher_keypair(kp, output, overwrite=overwrite)
+    except (CommonsError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(json.dumps({"key_id": kp.key_id, "path": str(saved)}, indent=2))
+
+
+@keys_app.command("show")
+def keys_show(
+    key_file: Annotated[Path, typer.Argument(help="Path to an existing publisher key file.")],
+) -> None:
+    """Inspect a saved publisher keypair's public key ID without printing private bytes."""
+    try:
+        kp = load_publisher_keypair(key_file)
+    except (CommonsError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(json.dumps({"key_id": kp.key_id, "path": str(key_file)}, indent=2))
+
+
+@app.command()
+def stage(
+    pack_id: Annotated[str, typer.Argument(help="Common Context Pack identifier.")],
+    tag: Annotated[str, typer.Option("--tag", help="Tag selecting published work pages.")],
+    version_str: Annotated[str, typer.Option("--version", help="Pack semver version.")] = "0.1.0",
+    store: Annotated[Path, typer.Option("--store", help="Owner store root.")] = Path("."),
+    qid: Annotated[
+        list[str] | None,
+        typer.Option("--qid", help="QID attribute as category=value[:weight] (repeatable)."),
+    ] = None,
+    trials_file: Annotated[
+        Path | None,
+        typer.Option("--trials", help="JSON file containing CalibrationTrial list."),
+    ] = None,
+    max_bytes: Annotated[int, typer.Option("--max-bytes")] = 65536,
+    min_trials: Annotated[int, typer.Option("--min-trials")] = 10,
+) -> None:
+    """Dry-run stage a Common Context Pack (SafePull scrub + QID risk + calibration summary)."""
+    try:
+        staged = stage_pack(
+            store,
+            pack_id=pack_id,
+            version=version_str,
+            tag=tag,
+            qid_attributes=_parse_qid_specs(qid or []),
+            trials=_load_trials(trials_file),
+            max_bytes=max_bytes,
+            min_trials=min_trials,
+        )
+    except (CommonsError, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    summary = {
+        "pack_id": staged.pack_id,
+        "version": staged.version,
+        "tag": staged.tag,
+        "page_count": sum(1 for k in staged.files if k.startswith("pages/")),
+        "pack_sha256": staged.qid_fingerprint.pack_sha256,
+        "solo_qid_score": staged.qid_fingerprint.solo_risk_score,
+        "calibration_status": staged.calibration.status,
+        "calibration_reason": staged.calibration.reason,
+        "turn0_broadcast": staged.turn0_broadcast,
+    }
+    typer.echo(json.dumps(summary, indent=2))
+
+
+@app.command()
+def publish(
+    pack_id: Annotated[str, typer.Argument(help="Common Context Pack identifier.")],
+    tag: Annotated[str, typer.Option("--tag", help="Tag selecting published work pages.")],
+    key_file: Annotated[Path, typer.Option("--key", help="Publisher Ed25519 key file.")],
+    version_str: Annotated[str, typer.Option("--version", help="Pack semver version.")] = "0.1.0",
+    store: Annotated[Path, typer.Option("--store", help="Owner store root.")] = Path("."),
+    qid: Annotated[
+        list[str] | None,
+        typer.Option("--qid", help="QID attribute as category=value[:weight] (repeatable)."),
+    ] = None,
+    trials_file: Annotated[
+        Path | None,
+        typer.Option("--trials", help="JSON file containing CalibrationTrial list."),
+    ] = None,
+    qid_threshold: Annotated[float, typer.Option("--qid-threshold")] = 4.0,
+    max_bytes: Annotated[int, typer.Option("--max-bytes")] = 65536,
+    min_trials: Annotated[int, typer.Option("--min-trials")] = 10,
+    require_calibration: Annotated[
+        bool, typer.Option("--require-calibration/--no-require-calibration")
+    ] = True,
+    enforce_ledger: Annotated[
+        bool, typer.Option("--enforce-ledger/--no-enforce-ledger")
+    ] = True,
+) -> None:
+    """Mint a signed, zero-ancestry Common Context Pack with Integrity, PCC & Calibration certs."""
+    try:
+        kp = load_publisher_keypair(key_file)
+        staged = stage_pack(
+            store,
+            pack_id=pack_id,
+            version=version_str,
+            tag=tag,
+            qid_attributes=_parse_qid_specs(qid or []),
+            trials=_load_trials(trials_file),
+            max_bytes=max_bytes,
+            min_trials=min_trials,
+        )
+        pack_dir = publish_pack(
+            store,
+            staged,
+            publisher_keypair=kp,
+            qid_threshold=qid_threshold,
+            enforce_cumulative_self_ledger=enforce_ledger,
+            require_calibration=require_calibration,
+        )
+    except (CommonsError, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(
+        json.dumps(
+            {
+                "pack_dir": str(pack_dir),
+                "pack_id": pack_id,
+                "version": version_str,
+                "publisher_key_id": kp.key_id,
+                "solo_qid_score": staged.qid_fingerprint.solo_risk_score,
+                "calibration_status": staged.calibration.status,
+            },
+            indent=2,
+        )
+    )
+
+
+@app.command()
+def fork(
+    source_pack: Annotated[Path, typer.Argument(help="Existing verified pack directory to fork.")],
+    dest: Annotated[Path, typer.Option("--dest", help="Destination directory for forked pack.")],
+    key_file: Annotated[Path, typer.Option("--key", help="New publisher Ed25519 key file.")],
+    version_str: Annotated[str, typer.Option("--version", help="New semver version.")],
+    qid_threshold: Annotated[float, typer.Option("--qid-threshold")] = 4.0,
+    require_calibration: Annotated[
+        bool, typer.Option("--require-calibration/--no-require-calibration")
+    ] = True,
+) -> None:
+    """Fork a verified Common Context Pack under a new publisher key while preserving ancestry."""
+    try:
+        kp = load_publisher_keypair(key_file)
+        out = fork_pack(
+            source_pack,
+            dest_dir=dest,
+            new_version=version_str,
+            new_publisher_keypair=kp,
+            qid_threshold=qid_threshold,
+            require_calibration=require_calibration,
+        )
+    except (CommonsError, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(json.dumps({"pack_dir": str(out), "publisher_key_id": kp.key_id}, indent=2))
 
 
 @app.command()
@@ -168,10 +633,17 @@ def verify(
     require_calibration: Annotated[
         bool, typer.Option("--require-calibration/--no-require-calibration")
     ] = True,
+    lean_binary: Annotated[
+        Path | None,
+        typer.Option("--lean-binary", help="Explicit path to Lean 4 pcc-check binary."),
+    ] = None,
 ) -> None:
     """Independently verify a Common Context Pack offline (Merkle + Ed25519 + PCC + Calibration)."""
     report = verify_pack_offline(
-        pack_dir, qid_threshold=qid_threshold, require_calibration=require_calibration
+        pack_dir,
+        qid_threshold=qid_threshold,
+        require_calibration=require_calibration,
+        lean_binary=lean_binary,
     )
     typer.echo(report.model_dump_json(indent=2))
     if not report.ok:

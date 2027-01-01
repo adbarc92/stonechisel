@@ -18,11 +18,9 @@ from stonechisel.clarity import ProgressiveClarityEngine
 
 MAX_LINE_BYTES = 1_048_576
 
-# Check reflected IDs and tool output too. Refuse a payload as a whole rather
-# than silently modifying a mandatory policy or invalidating its byte count.
+# Refuse reflected host paths in request IDs without rejecting REST routes (/api/v1) in docs.
 _HOST_PATH = re.compile(
-    r"(?i)\b[a-z]:[\\/]|\\\\[\w.-]+\\|file://|"
-    r"(?<![\w./])/(?:[\w.~+-]+/|home\b|users\b|tmp\b|var\b|etc\b|root\b)"
+    r"(?i)\b[a-z]:[\\/]|\\\\[\w.-]+\\|file://|(?<![\w./])/(?:users|home|root)/"
 )
 
 
@@ -65,7 +63,9 @@ def _error(request_id: object, code: int, message: str) -> dict[str, object]:
 
 
 def _respond(
-    get_engine: Callable[[], ProgressiveClarityEngine], line: bytes
+    get_engine: Callable[[], ProgressiveClarityEngine],
+    line: bytes,
+    root_markers: tuple[str, ...] = (),
 ) -> dict[str, object] | None:
     try:
         request = json.loads(line.decode("utf-8"))
@@ -117,8 +117,8 @@ def _respond(
             return _error(request_id, -32602, "Invalid tool arguments")
         try:
             payload = arguments.run(get_engine())
-            # Escaped whitespace in JSON must not hide the start of a path.
-            if _HOST_PATH.search(re.sub(r"\\[nrt]", " ", payload)):
+            normalized = payload.replace("\\\\", "\\")
+            if any(marker and marker in normalized for marker in root_markers):
                 return _error(request_id, -32603, "Internal error")
         except Exception:
             # Keep the session alive without exposing local paths or database errors.
@@ -146,6 +146,10 @@ def run_mcp_stdio(
     """Serve a single domain until EOF, leaving ownership of both streams to the caller."""
     source: BinaryIO | TextIO = getattr(sys.stdin, "buffer", sys.stdin) if stdin is None else stdin
     target = sys.stdout if stdout is None else stdout
+    resolved_root = root.resolve()
+    root_markers = tuple(
+        marker for marker in (str(resolved_root), resolved_root.as_posix()) if len(marker) > 3
+    )
     with ExitStack() as stack:
         # Open the store inside the tool error boundary so startup failures
         # cannot leak a traceback and non-tool requests need no disk access.
@@ -164,6 +168,6 @@ def run_mcp_stdio(
             elif not line.strip():
                 continue
             else:
-                response = _respond(get_engine, line)
+                response = _respond(get_engine, line, root_markers)
             if response is not None:
                 print(json.dumps(response), file=target, flush=True)

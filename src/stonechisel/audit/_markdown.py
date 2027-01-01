@@ -55,14 +55,16 @@ def _local_link(link: str) -> str | None:
     return unquote(target)
 
 
-def markdown_targets(root: Path, paths: list[Path] | None = None) -> set[str]:
+def markdown_targets(
+    root: Path, entries: list[tuple[str, Path]] | None = None
+) -> set[str]:
     """Index repository paths and bare note names once, including non-store Markdown."""
-    if paths is None:
-        paths = _iter_markdown_files(root, in_place=True)
+    if entries is None:
+        entries = _iter_markdown_files(root, in_place=True)
     return {
         key.casefold()
-        for path in paths
-        for key in (path.stem, path.relative_to(root).with_suffix("").as_posix())
+        for relpath, path in entries
+        for key in (path.stem, relpath.removesuffix(".md"))
     }
 
 

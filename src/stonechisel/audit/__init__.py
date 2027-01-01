@@ -94,12 +94,11 @@ def run_check(root: Path, *, today: str | None = None) -> CheckReport:
     root = root.resolve()
     as_of = date.fromisoformat(today) if today is not None else date.today()
     layout = resolve_layout(root)
-    paths = _iter_markdown_files(root, in_place=layout.in_place)
+    entries = _iter_markdown_files(root, in_place=layout.in_place)
     default = Compartment.WORK if layout.in_place else Compartment.UNCLASSIFIED
-    report = CheckReport(root=str(root), today=as_of.isoformat(), docs_checked=len(paths))
+    report = CheckReport(root=str(root), today=as_of.isoformat(), docs_checked=len(entries))
     targets: set[str] | None = None
-    for path in paths:
-        relpath = path.relative_to(root).as_posix()
+    for relpath, path in entries:
         raw = path.read_bytes()
         try:
             metadata, body = parse_okf_document(
@@ -121,7 +120,7 @@ def run_check(root: Path, *, today: str | None = None) -> CheckReport:
                     CheckFinding(kind="code-drift", file=relpath, ref=anchor.path, message=error)
                 )
         if targets is None and "[[" in body:
-            targets = markdown_targets(root, paths if layout.in_place else None)
+            targets = markdown_targets(root, entries if layout.in_place else None)
         offset = raw.count(b"\n") - body.count("\n")
         report.findings.extend(check_references(root, relpath, body, targets or (), offset))
         signals = scan_asi06_injection(metadata.title) + scan_asi06_injection(body)

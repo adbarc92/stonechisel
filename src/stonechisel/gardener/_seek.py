@@ -22,16 +22,17 @@ from stonechisel.models import (
     SeekCandidate,
     SeekCandidateKind,
     SeekReport,
+    SourceRevision,
     SpecialistRole,
 )
 from stonechisel.onboard._source import files, linked
 from stonechisel.onboard._steps import _decision
-from stonechisel.store import load_all_objects_resilient, resolve_layout
+from stonechisel.store import StoreLayout, load_all_objects_resilient, resolve_layout
 
 from . import GardenerRuntime, WriteQuarantineError, _atomic_destination
 
 _STATE = TypeAdapter(dict[str, dict[str, Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]]])
-_MARKER = re.compile(r"<!-- seek-fingerprint: ([a-f0-9]{64}) -->")
+_MARKER = re.compile(r"<!-- seek-fingerprint: ([a-fA-F0-9]{64}) -->")
 _TEXT = {".md", ".markdown", ".txt"}
 
 
@@ -48,6 +49,57 @@ def _normalized(ref: str) -> str:
     return posixpath.normpath(path).lstrip("/")
 
 
+def _evidence_key(roots: Sequence[str]) -> frozenset[str]:
+    return frozenset(map(_normalized, roots))
+
+
+def _store_layout(store_root: Path) -> StoreLayout:
+    if linked(store_root) or not store_root.is_dir():
+        raise ValueError(f"Expected an unlinked store directory: {store_root}")
+    return resolve_layout(store_root)
+
+
+def _validated_sources(store_root: Path, sources: Sequence[Path]) -> tuple[StoreLayout, list[Path]]:
+    layout = _store_layout(store_root)
+    origins = []
+    for src in sources:
+        if linked(src) or not (src.is_file() or src.is_dir()):
+            raise ValueError(f"Expected an unlinked file or directory: {src}")
+        origin = src.resolve()
+        if layout.root.is_relative_to(origin) or origin.is_relative_to(layout.root):
+            raise ValueError("Source and store must be disjoint")
+        origins.append(origin)
+    return layout, origins
+
+
+def _state_path(layout: StoreLayout) -> Path:
+    relative = (layout.local_dir / "seek-state.json").relative_to(layout.root)
+    return GardenerRuntime(layout.root)._checked_path(relative.as_posix())
+
+
+def _read_state(layout: StoreLayout) -> dict[str, dict[str, str]]:
+    try:
+        return _STATE.validate_json(_state_path(layout).read_bytes())
+    except (FileNotFoundError, ValidationError):
+        return {}
+
+
+def _write_state(layout: StoreLayout, state: dict[str, dict[str, str]]) -> None:
+    with _atomic_destination(_state_path(layout)) as temp:
+        temp.write_bytes(_STATE.dump_json(state, indent=2))
+
+
+def advance_seek_cursor(store_root: Path, *, source_revisions: Sequence[SourceRevision]) -> None:
+    """Merge acknowledged snapshots without reading newer edits from the source."""
+    if not source_revisions:
+        return
+    layout = _store_layout(store_root)
+    state = _read_state(layout)
+    for revision in source_revisions:
+        state.setdefault(revision.origin, {})[revision.relpath] = revision.sha256
+    _write_state(layout, state)
+
+
 def _notes(source: Path, warnings: list[str]) -> Iterator[tuple[Path, bytes, str]]:
     base = source if source.is_dir() else source.parent
     for rel in files(source, warnings):
@@ -62,6 +114,25 @@ def _notes(source: Path, warnings: list[str]) -> Iterator[tuple[Path, bytes, str
             warnings.append(f"Skipped unreadable or binary file: {rel}")
             continue
         yield rel, raw, text
+
+
+def baseline_sources(store_root: Path, sources: Sequence[Path]) -> SeekReport:
+    """Record current note revisions without archiving evidence or staging proposals."""
+    layout, origins = _validated_sources(store_root, sources)
+    state = _read_state(layout)
+    warnings: list[str] = []
+    for origin in origins:
+        revisions = state.setdefault(origin.as_posix(), {})
+        for rel, raw, _ in _notes(origin, warnings):
+            revisions[rel.as_posix()] = sha256(raw).hexdigest()
+    _write_state(layout, state)
+    return SeekReport(
+        store_root=str(layout.root),
+        sources_scanned=list(map(str, origins)),
+        dry_run=False,
+        source_mutated=False,
+        warnings=warnings,
+    )
 
 
 def _target(gardener: GardenerRuntime, slug: str, rel: Path) -> tuple[str, bool]:
@@ -103,10 +174,10 @@ class _Run:
         self.unmarked: set[tuple[str, str, frozenset[str]]] = set()
         self.cited: set[str] = set()
         for prop in self.gardener.list_proposals():
-            roots = frozenset(map(_normalized, prop.evidence_roots))
+            roots = _evidence_key(prop.evidence_roots)
             self.cited.update(roots)
             if marker := _MARKER.match(prop.content):
-                self.fingerprints.add(marker[1])
+                self.fingerprints.add(marker[1].lower())
             elif prop.state != ProposalState.REJECTED:
                 self.unmarked.add((prop.target_relpath, prop.action, roots))
 
@@ -115,15 +186,15 @@ class _Run:
         report = self.report
         report.candidates.append(cand)
         target = cand.target_relpath
-        if report.dry_run or target is None:
-            return False
-        roots = frozenset(map(_normalized, cand.evidence_roots))
+        roots = _evidence_key(cand.evidence_roots)
         # Marked proposals are revision-specific. A new revision can have the
         # exact same target, action and evidence location as its predecessor.
         if cand.fingerprint in self.fingerprints or (target, cand.action, roots) in self.unmarked:
             cand.skipped_reason = "duplicate_proposal"
             report.skipped_duplicates += 1
-            return True
+            return not report.dry_run
+        if report.dry_run or target is None:
+            return False
         if self.enforce_budget and not self.gardener.has_budget(cand.specialist):
             cand.skipped_reason = "budget_exceeded"
             report.budget_blocked += 1
@@ -156,17 +227,16 @@ class _Run:
         return True
 
 
-def _sources(run: _Run, origins: Sequence[Path], state_rel: str) -> None:
+def _sources(run: _Run, origins: Sequence[Path], layout: StoreLayout) -> None:
     report = run.report
     try:
-        path = run.gardener._checked_path(state_rel)
+        state = _read_state(layout)
     except WriteQuarantineError:
         report.warnings.append("Ignoring unsafe seek state path")
-        path = None
-    try:
-        state = _STATE.validate_json(path.read_bytes()) if path else {}
-    except (FileNotFoundError, ValidationError):
         state = {}
+        writable = False
+    else:
+        writable = True
 
     changed = False
     for source in origins:
@@ -192,6 +262,7 @@ def _sources(run: _Run, origins: Sequence[Path], state_rel: str) -> None:
                 specialist=SpecialistRole.GROW if modified else SpecialistRole.HARVEST,
                 action="update" if modified or exists else "create",
                 source_ref=str(source / rel if source.is_dir() else source),
+                source_revision=SourceRevision(origin=key, relpath=name, sha256=digest),
                 target_relpath=target,
                 title=_title(rel, text),
                 summary=f"{'Modified' if modified else 'New'} source: {name}",
@@ -202,9 +273,8 @@ def _sources(run: _Run, origins: Sequence[Path], state_rel: str) -> None:
             if run.stage(cand, text, raw):
                 revisions[name] = digest
                 changed = True
-    if changed and path is not None:
-        with _atomic_destination(run.gardener._checked_path(state_rel)) as temp:
-            temp.write_bytes(_STATE.dump_json(state, indent=2))
+    if changed and writable:
+        _write_state(layout, state)
 
 
 def _title(rel: Path, text: str) -> str:
@@ -314,26 +384,15 @@ def seek_context(
     today: str | None = None,
 ) -> SeekReport:
     """Preview or quarantine new evidence and maintenance work. Never approve edits."""
-    if linked(store_root) or not store_root.is_dir():
-        raise ValueError(f"Expected an unlinked store directory: {store_root}")
-    layout = resolve_layout(store_root)
+    layout, origins = _validated_sources(store_root, sources)
     root = layout.root
-    origins = []
-    for src in sources:
-        if linked(src) or not (src.is_file() or src.is_dir()):
-            raise ValueError(f"Expected an unlinked file or directory: {src}")
-        origin = src.resolve()
-        if root.is_relative_to(origin) or origin.is_relative_to(root):
-            raise ValueError("Source and store must be disjoint")
-        origins.append(origin)
 
     report = SeekReport(
         store_root=str(root), dry_run=dry_run, sources_scanned=list(map(str, origins))
     )
     run = _Run(root, report, compartment, max_proposals, enforce_budget, validate)
     if origins:
-        state = layout.local_dir / "seek-state.json"
-        _sources(run, origins, state.relative_to(root).as_posix())
+        _sources(run, origins, layout)
     if include_hygiene or include_evidence:
         objects, errors = load_all_objects_resilient(root)
         report.warnings.extend(f"{file}: {error}" for file, error in errors)
@@ -343,7 +402,7 @@ def seek_context(
             _evidence(run, objects)
     if include_gaps:
         for gap in load_query_gaps(root):
-            report.candidates.append(
+            run.stage(
                 SeekCandidate(
                     kind="query-gap",
                     specialist=SpecialistRole.GROW,
@@ -353,6 +412,7 @@ def seek_context(
                     summary=f"Unanswered {gap.miss_count}x in domain {gap.domain}",
                     fingerprint=_digest("query-gap", gap.domain, gap.query.casefold()),
                     skipped_reason="advisory_only",
-                )
+                ),
+                "",
             )
     return report

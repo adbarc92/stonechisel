@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 import tomllib
 from collections.abc import Sequence
@@ -12,6 +13,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from math import fsum
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from stonechisel.clarity import ProgressiveClarityEngine
@@ -37,13 +39,25 @@ from . import (
     WriteQuarantineError,
     _atomic_destination,
 )
-from ._seek import _digest, seek_context
+from ._seek import _MARKER, _digest, _evidence_key, advance_seek_cursor, seek_context
 
 CURATOR_PRESETS: dict[str, dict[str, Any]] = {
     "codex": {
         "label": "Codex (Astra)",
         "default_model": "gpt-6.3-astra",
-        "command_template": ["codex", "exec", "--model", "{model}", "-"],
+        "command_template": [
+            "codex",
+            "exec",
+            "--model",
+            "{model}",
+            "--sandbox",
+            "read-only",
+            "--skip-git-repo-check",
+            "--ephemeral",
+            "-o",
+            "{output_file}",
+            "-",
+        ],
     },
     "claude": {
         "label": "Claude Code",
@@ -71,7 +85,9 @@ _INSTRUCTIONS = (
     "files or approve changes. Cite original evidence roots, deduplicate shared sources "
     "and preserve disagreements. Never cite proposals, the target itself, or recursive "
     "summaries as independent evidence. Keep derivation depth at most two. Skip unsupported "
-    "changes and use query gaps only as leads."
+    "changes and use query gaps only as leads. Each submission may include the item's "
+    "candidate.fingerprint as fingerprint. List fingerprints of items needing no change "
+    "in skipped_fingerprints."
 )
 
 
@@ -221,6 +237,8 @@ def build_curate_packet(
         for candidate in report.candidates:
             if len(packet.items) >= max_items:
                 break
+            if candidate.skipped_reason == "duplicate_proposal":
+                continue
             # Seek is store-wide. Only the bound domain's gaps and documents
             # may be sent to this curator, including direct source matches.
             if candidate.kind == "query-gap" and candidate.fingerprint != _digest(
@@ -253,19 +271,34 @@ def apply_curate_batch(
     validate: bool = True,
     enforce_budget: bool = False,
     compartment: Compartment = Compartment.WORK,
+    packet: CuratePacket | None = None,
 ) -> CurateApplyReport:
     gardener = GardenerRuntime(store_root)
     report = CurateApplyReport(
         store_root=str(gardener.root), submitted_count=len(batch.submissions)
     )
+    candidates = [item.candidate for item in packet.items] if packet else []
+    fingerprints = {
+        (cand.target_relpath, _evidence_key(cand.evidence_roots)): cand.fingerprint
+        for cand in candidates
+    }
+    acknowledged = {fp.lower() for fp in batch.skipped_fingerprints}
     for sub in batch.submissions:
+        fp = sub.fingerprint
+        if fp is None:
+            fp = fingerprints.get((sub.target_relpath, _evidence_key(sub.evidence_roots)))
+        content = sub.content
+        if fp and re.fullmatch(r"[a-fA-F0-9]{64}", fp):
+            fp = fp.lower()
+            if not _MARKER.match(content):
+                content = f"<!-- seek-fingerprint: {fp} -->\n\n{content}"
         try:
             prop = gardener.propose(
                 specialist=sub.specialist,
                 target_relpath=sub.target_relpath,
                 action=sub.action,
                 title=sub.title,
-                content=sub.content,
+                content=content,
                 evidence_roots=sub.evidence_roots,
                 compartment=sub.compartment or compartment,
                 derivation_depth=sub.derivation_depth,
@@ -280,23 +313,49 @@ def apply_curate_batch(
             continue
         pid = prop.proposal_id
         report.staged_proposals.append(pid)
+        if fp:
+            acknowledged.add(fp)
         if validate:
             if gardener.validate_proposal(pid).state == ProposalState.VALIDATED:
                 report.validated_proposals.append(pid)
             else:
                 report.rejected_proposals.append(pid)
+    if packet:
+        advance_seek_cursor(
+            store_root,
+            source_revisions=[
+                cand.source_revision
+                for cand in candidates
+                if cand.kind in {"source-new", "source-modified"}
+                and cand.fingerprint in acknowledged
+                and cand.source_revision is not None
+            ],
+        )
     return report
 
 
-def parse_curate_batch(text: str) -> CurateBatch:
-    """Accept the batch envelope or a submission array, optionally fenced."""
+def _batch_json(text: str) -> object:
     try:
-        data = json.loads(text)
+        return json.loads(text)
     except json.JSONDecodeError:
-        match = re.search(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL | re.IGNORECASE)
-        if not match:
-            raise
-        data = json.loads(match[1])
+        for match in re.finditer(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL | re.IGNORECASE):
+            try:
+                return json.loads(match[1])
+            except json.JSONDecodeError:
+                continue
+        decoder = json.JSONDecoder()
+        for start in re.finditer(r"[{\[]", text):
+            try:
+                data, _ = decoder.raw_decode(text, start.start())
+                return data
+            except json.JSONDecodeError:
+                continue
+        raise
+
+
+def parse_curate_batch(text: str) -> CurateBatch:
+    """Accept a batch envelope or submission array, even inside fences or prose."""
+    data = _batch_json(text)
     return CurateBatch.model_validate({"submissions": data} if isinstance(data, list) else data)
 
 
@@ -311,21 +370,43 @@ def run_curator_command(
 ) -> CurateApplyReport:
     if not command:
         raise ValueError("A curator command is required")
-    result = subprocess.run(
-        list(command),
-        input=packet.model_dump_json(),
-        text=True,
-        capture_output=True,
-        timeout=timeout_sec,
-        check=False,
-    )
-    if result.returncode:
-        raise ValueError(f"Curator exited with code {result.returncode}: {result.stderr[-2000:]}")
+    path = Path(command[0])
+    explicit = path.name != command[0] and path.is_file()
+    executable = command[0] if explicit else shutil.which(command[0])
+    if not executable:
+        raise ValueError(f"Curator executable not found: {command[0]}")
+    with TemporaryDirectory() as tmp:
+        schema = Path(tmp) / "schema.json"
+        output = Path(tmp) / "output.json"
+        if any("{schema_file}" in arg for arg in command):
+            schema.write_text(
+                json.dumps(CurateBatch.model_json_schema(), indent=2), encoding="utf-8"
+            )
+        args = [
+            arg.replace("{schema_file}", str(schema)).replace("{output_file}", str(output))
+            for arg in command[1:]
+        ]
+        result = subprocess.run(
+            [executable, *args],
+            input=packet.model_dump_json(),
+            encoding="utf-8",
+            capture_output=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        if result.returncode:
+            raise ValueError(
+                f"Curator exited with code {result.returncode}: {result.stderr[-2000:]}"
+            )
+        response = result.stdout
+        if any("{output_file}" in arg for arg in command) and output.is_file():
+            response = output.read_text(encoding="utf-8-sig").strip() or response
     return apply_curate_batch(
         store_root,
-        parse_curate_batch(result.stdout),
+        parse_curate_batch(response),
         validate=validate,
         enforce_budget=enforce_budget,
+        packet=packet,
     )
 
 

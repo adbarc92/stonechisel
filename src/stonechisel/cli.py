@@ -38,6 +38,7 @@ from stonechisel.gardener import (
     WriteQuarantineError,
     _atomic_destination,
     apply_curate_batch,
+    baseline_sources,
     build_curate_packet,
     load_curator_config,
     run_curator_command,
@@ -387,33 +388,44 @@ def seek(
     max_proposals: Annotated[int, typer.Option("--max-proposals", min=0)] = 20,
     enforce_budget: Annotated[bool, typer.Option("--enforce-budget")] = False,
     apply: Annotated[bool, typer.Option("--apply", help="Stage proposals for review.")] = False,
+    baseline: Annotated[
+        bool, typer.Option("--baseline", help="Record current sources without staging proposals.")
+    ] = False,
     validate: Annotated[bool, typer.Option("--validate", help="Check staged proposals.")] = False,
     today: Annotated[str | None, typer.Option("--today", help="Check date (YYYY-MM-DD).")] = None,
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Discover changed sources, uncited evidence, document issues and query gaps."""
     try:
-        report = seek_context(
-            store,
-            sources=source or [],
-            compartment=compartment,
-            include_hygiene=hygiene,
-            include_evidence=evidence,
-            include_gaps=gaps,
-            max_proposals=max_proposals,
-            enforce_budget=enforce_budget,
-            dry_run=not apply,
-            validate=validate,
-            today=today,
-        )
+        if baseline:
+            if apply:
+                raise ValueError("--baseline cannot be combined with --apply")
+            if not source:
+                raise ValueError("--baseline requires --source")
+            report = baseline_sources(store, source)
+        else:
+            report = seek_context(
+                store,
+                sources=source or [],
+                compartment=compartment,
+                include_hygiene=hygiene,
+                include_evidence=evidence,
+                include_gaps=gaps,
+                max_proposals=max_proposals,
+                enforce_budget=enforce_budget,
+                dry_run=not apply,
+                validate=validate,
+                today=today,
+            )
     except (ValueError, WriteQuarantineError, OSError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from None
     if as_json:
         typer.echo(report.model_dump_json(indent=2))
         return
+    mode = "Baselined" if baseline else "Applied" if apply else "Dry run"
     typer.echo(
-        f"{'Applied' if apply else 'Dry run'}  candidates={len(report.candidates)} "
+        f"{mode}  candidates={len(report.candidates)} "
         f"staged={len(report.staged_proposals)} validated={len(report.validated_proposals)} "
         f"rejected={len(report.rejected_proposals)} duplicates={report.skipped_duplicates} "
         f"budget_blocked={report.budget_blocked}"
@@ -874,6 +886,7 @@ def curate_apply(
 def curate_run(
     store: Annotated[Path, typer.Option("--store")] = Path("."),
     source: Annotated[list[Path] | None, typer.Option("--source")] = None,
+    max_items: Annotated[int | None, typer.Option("--max-items", min=1, max=100)] = None,
     provider: Annotated[CuratorProvider | None, typer.Option("--provider")] = None,
     model: Annotated[str | None, typer.Option("--model")] = None,
     cmd: Annotated[str | None, typer.Option("--cmd")] = None,
@@ -885,7 +898,9 @@ def curate_run(
 ) -> None:
     """Send a packet to a trusted curator command and quarantine its response."""
     with _proposal_errors():
-        config = _curator_options(store, provider=provider, model=model, cmd=cmd, source=source)
+        config = _curator_options(
+            store, provider=provider, model=model, cmd=cmd, source=source, max_items=max_items
+        )
         template = config.command or CURATOR_PRESETS[config.provider]["command_template"]
         if not template:
             raise ValueError("Provide --cmd for the custom provider")

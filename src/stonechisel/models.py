@@ -239,6 +239,16 @@ class QueryGapRecord(BaseModel):
     last_seen: str
 
 
+class SourceRevision(BaseModel):
+    """Identify the bytes scanned under a directory or single-file source."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    origin: str
+    relpath: str
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class SeekCandidate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -246,6 +256,7 @@ class SeekCandidate(BaseModel):
     specialist: SpecialistRole
     action: Literal["create", "update", "deprecate", "dispute", "harvest"]
     source_ref: str
+    source_revision: SourceRevision | None = None
     target_relpath: str | None = None
     title: str
     summary: str
@@ -333,6 +344,7 @@ class CurateSubmission(BaseModel):
     action: Literal["create", "update", "deprecate", "dispute", "harvest"] = "update"
     title: str
     content: str
+    fingerprint: str | None = None
     evidence_roots: list[str] = Field(default_factory=list)
     compartment: Compartment | None = None
     derivation_depth: int = Field(default=1, ge=1, le=4)
@@ -342,6 +354,7 @@ class CurateBatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     submissions: list[CurateSubmission] = Field(default_factory=list)
+    skipped_fingerprints: list[str] = Field(default_factory=list)
 
 
 class BlockedSubmission(BaseModel):

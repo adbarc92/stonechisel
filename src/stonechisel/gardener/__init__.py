@@ -44,6 +44,7 @@ __all__ = [
     "SpecialistBudgetExceededError",
     "WriteQuarantineError",
     "apply_curate_batch",
+    "baseline_sources",
     "build_curate_packet",
     "load_curator_config",
     "run_curator_command",
@@ -296,4 +297,4 @@ from ._curate import (  # noqa: E402
     save_curator_config,
     summarize_utility,
 )
-from ._seek import seek_context  # noqa: E402
+from ._seek import baseline_sources, seek_context  # noqa: E402

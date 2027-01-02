@@ -109,6 +109,11 @@ def _run(
             result.skipped_count += 1
         elif root is not None:
             _write(root, step, result)
+    if not dry_run and not ingest and root is not None:
+        # Seek imports the onboarding source walker during module initialization.
+        from stonechisel.gardener import baseline_sources
+
+        result.warnings.extend(baseline_sources(root, [source]).warnings)
     result.warnings = list(dict.fromkeys(result.warnings))
     return result
 

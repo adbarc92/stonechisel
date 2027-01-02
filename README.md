@@ -208,6 +208,10 @@ Run `stonechisel seek` to preview changed source notes, uncited evidence, stale 
 broken references and code drift. Each `--source` can be a file or directory outside the
 store. Neither path may contain the other. The preview writes nothing.
 
+Use `stonechisel seek --baseline --store ./soil --source ../notes` to record the
+current notes without copying evidence or staging proposals. Later scans report new
+and edited notes. `onboard --apply` records this baseline automatically.
+
 ```bash
 stonechisel route "checkpoint durability" --store ./soil --record-gaps
 stonechisel seek --store ./soil --source ../notes --source ../specs --json
@@ -254,6 +258,11 @@ For an unattended pass, `stonechisel curate run --enforce-budget` sends the pack
 to the configured CLI on stdin and stages its JSON response. Only run a command you
 trust with this data. A provider may use the network. Budget enforcement blocks
 specialists with negative net utility. Neither workflow approves proposals.
+
+Use `stonechisel curate run --max-items 5` to limit one pass without changing the
+saved configuration. Return an item's `candidate.fingerprint` as `fingerprint` on a
+submission, or list it in `skipped_fingerprints` when no change is needed. The next
+pass skips those source revisions until the notes change.
 
 ## Minimal Local Workbench UI (`stonechisel ui`)
 

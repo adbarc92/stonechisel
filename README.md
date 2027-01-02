@@ -197,7 +197,7 @@ stonechisel check --strict
 To decline an edit before approval, run `stonechisel proposals reject "$id" --reason "Superseded by the runbook"`.
 Single validation exits 1 on rejection. To process the whole quarantine, run
 `stonechisel proposals validate --all`. A completed batch exits 0 even with rejections.
-Inspect the results with `stonechisel proposals list --state rejected`. All four
+Inspect the results with `stonechisel proposals list --state rejected`. All
 `proposals` commands accept `--store PATH` and `--json`.
 
 ---
@@ -230,6 +230,61 @@ frequent first. They are advisory only and never become proposals.
 
 ---
 
+## Overnight Intelligent Curators (`stonechisel curate`)
+
+From the store root, choose an agent and set a limit for each run. Sources stay
+read-only. Use `--no-sources` to clear saved paths. Run `curate config` without
+overrides to inspect the current settings.
+
+```bash
+stonechisel curate config --provider ollama --model qwen3:32b --source ../notes --max-items 10
+stonechisel curate packet --out ../packet.json
+```
+
+Inspect the packet before sharing it. It includes policies, related context, source
+excerpts and a submission schema. Give it to a trusted agent and save its JSON
+response as `../submissions.json`. Then stage and validate the suggestions for review.
+
+```bash
+stonechisel curate apply ../submissions.json
+stonechisel curate utility
+```
+
+For an unattended pass, `stonechisel curate run --enforce-budget` sends the packet
+to the configured CLI on stdin and stages its JSON response. Only run a command you
+trust with this data. A provider may use the network. Budget enforcement blocks
+specialists with negative net utility. Neither workflow approves proposals.
+
+## Minimal Local Workbench UI (`stonechisel ui`)
+
+```bash
+stonechisel ui --domain work --json
+```
+
+Open the reported HTML file locally. The default is `.local/workbench.html`
+(`.stonechisel/.local/workbench.html` in-place). Use `--out PATH` to change it or
+repeat `--source PATH` to preview different sources. Keep the file private. It embeds
+all proposals, curator settings, discovery results and query gaps. The domain
+controls current-document previews. No server, network or browser launch is needed.
+
+Compare Markdown in **Review Queue**, inspect **Context Radar** and **Store Health**,
+or copy commands from **Curator Setup**. Choices live in the open page until you
+download `decisions.json`. Inspect it, then run the copied command from the download
+directory, or pass the file path explicitly.
+
+```bash
+stonechisel proposals apply-decisions ../decisions.json --json
+stonechisel ui
+```
+
+The command accepts `{"decisions":[{"proposal_id":"…","decision":"validate"}]}`
+or a bare array, including via `-` on stdin. Choose `validate`, `reject` (optional
+`reason`) or `approve`. Only validated proposals can be approved. Check each result
+even when the batch exits successfully. Regenerate and reload the snapshot after
+applying decisions. Use `--no-record-utility` to skip approval and rejection telemetry.
+
+---
+
 ## CLI Reference
 
 | Command | Purpose |
@@ -247,6 +302,9 @@ frequent first. They are advisory only and never become proposals.
 | `stonechisel proposals show <id>` | Inspect the full edit, trust change, evidence, and any rejection reason |
 | `stonechisel proposals validate <id>` or `--all` | Check one proposal or every quarantined proposal without promotion |
 | `stonechisel proposals reject <id> [--reason TEXT]` | Reject an unapproved proposal and record the reviewer's reason |
+| `stonechisel curate config\|packet\|apply\|run\|utility` | Configure a curator, exchange packets and submissions, run a pass or inspect budgets |
+| `stonechisel ui [--source PATH] [--domain work] [--out PATH]` | Write a standalone offline review workbench |
+| `stonechisel proposals apply-decisions <file-or-dash>` | Apply review decisions in order and report individual failures |
 | `stonechisel approve <id>` | Explicitly promote a validated proposal with automatic trust downgrade |
 | `stonechisel keys generate\|show` | Create or inspect Ed25519 publisher keypairs |
 | `stonechisel stage / publish / fork` | SafePull export, cumulative QID accounting, signing, and ancestry-preserving forks |

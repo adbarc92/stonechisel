@@ -7,7 +7,6 @@ import shlex
 import subprocess
 import sys
 import tempfile
-import tomllib
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -15,6 +14,7 @@ from pathlib import Path
 from typing import Annotated, Literal, cast
 
 import typer
+import yaml
 from pydantic import TypeAdapter
 
 from stonechisel import __version__
@@ -22,9 +22,7 @@ from stonechisel.audit import run_check
 from stonechisel.clarity import ProgressiveClarityEngine
 from stonechisel.commons import (
     CommonsError,
-    QidLedgerCorruptError,
     compose_and_mount_packs,
-    find_pcc_check_binary,
     fork_pack,
     generate_publisher_keypair,
     load_publisher_keypair,
@@ -59,21 +57,23 @@ from stonechisel.models import (
     OKFMetadata,
     OnboardSourceKind,
     Proposal,
+    ProposalDecisionBatch,
+    ProposalDecisionReport,
+    ProposalDecisionResult,
     ProposalState,
     QidAttribute,
     SpecialistRole,
-    StoreStatusReport,
     TrustState,
 )
 from stonechisel.onboard import apply_onboard, ingest_path, plan_onboard
-from stonechisel.privacy import compute_qid_risk, load_qid_ledger
+from stonechisel.status import collect_store_status
 from stonechisel.store import (
     CANONICAL_DIRS,
     init_store,
-    load_all_objects_resilient,
     resolve_layout,
     write_okf_document,
 )
+from stonechisel.ui import workbench_metadata, write_workbench_html
 
 app = typer.Typer(
     name="stonechisel",
@@ -86,7 +86,7 @@ app = typer.Typer(
 )
 keys_app = typer.Typer(help="Manage Ed25519 publisher keypairs.")
 app.add_typer(keys_app, name="keys")
-proposals_app = typer.Typer(help="Inspect, validate, and reject quarantined Gardener proposals.")
+proposals_app = typer.Typer(help="Inspect Gardener proposals and apply review decisions.")
 app.add_typer(proposals_app, name="proposals")
 curate_app = typer.Typer(
     help="Context-enriched overnight curator packet, apply, run, config, and utility."
@@ -313,68 +313,7 @@ def status(
     as_json: Annotated[bool, typer.Option("--json", help="Emit structured JSON report.")] = False,
 ) -> None:
     """Show read-only store health, compartments, proposals, mounted packs, QID ledger, and Lean."""
-    layout = resolve_layout(path)
-    cfg: dict[str, object] = {}
-    if layout.config_path.is_file():
-        try:
-            cfg = tomllib.loads(layout.config_path.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError):
-            cfg = {}
-    objs, _ = load_all_objects_resilient(layout.root)
-    comp_counts = dict(sorted(Counter(o.metadata.compartment.value for o in objs).items()))
-
-    proposals_dir = layout.root / "proposals"
-    pending = 0
-    if proposals_dir.is_dir() and not proposals_dir.is_symlink():
-        for pf in proposals_dir.glob("*.json"):
-            if pf.is_file() and not pf.is_symlink():
-                try:
-                    data = json.loads(pf.read_text(encoding="utf-8"))
-                    if not isinstance(data, dict) or data.get("state") in {
-                        "proposed",
-                        "quarantined",
-                        "validated",
-                    }:
-                        pending += 1
-                except (OSError, ValueError):
-                    pending += 1
-
-    imports_dir = layout.root / "imports"
-    mounted: list[str] = []
-    if imports_dir.is_dir() and not imports_dir.is_symlink():
-        mounted = sorted(
-            p.name
-            for p in imports_dir.iterdir()
-            if "@" in p.name and p.is_dir() and not p.is_symlink()
-        )
-
-    ledger_entries = 0
-    ledger_score = 0.0
-    ledger_ok = True
-    try:
-        entries = load_qid_ledger(layout.root)
-        ledger_entries = len(entries)
-        if entries:
-            ledger_score, _ = compute_qid_risk([a for e in entries for a in e.attributes])
-    except QidLedgerCorruptError:
-        ledger_ok = False
-
-    lean_bin = find_pcc_check_binary()
-    rep = StoreStatusReport(
-        root=str(layout.root),
-        in_place=layout.in_place,
-        turn0_broadcast=str(cfg.get("turn0_broadcast", "disabled_silent")),
-        qid_threshold=float(cast(int | float | str, cfg.get("qid_threshold", 4.0))),
-        total_docs=len(objs),
-        compartment_counts=comp_counts,
-        pending_proposals=pending,
-        mounted_packs=mounted,
-        qid_ledger_entries=ledger_entries,
-        qid_ledger_score=ledger_score,
-        qid_ledger_ok=ledger_ok,
-        lean_pcc_available=lean_bin is not None,
-        lean_pcc_path=str(lean_bin) if lean_bin is not None else None,
-    )
+    rep = collect_store_status(path)
     if as_json:
         typer.echo(rep.model_dump_json(indent=2))
     else:
@@ -537,6 +476,24 @@ def _proposal_errors() -> Iterator[None]:
         raise typer.Exit(code=1) from None
 
 
+@app.command()
+def ui(
+    store: Annotated[Path, typer.Option("--store")] = Path("."),
+    source: Annotated[list[Path] | None, typer.Option("--source")] = None,
+    domain: Annotated[str, typer.Option("--domain")] = "work",
+    out: Annotated[Path | None, typer.Option("--out")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Write a self-contained offline review workbench."""
+    with _proposal_errors():
+        dest = out or resolve_layout(store).local_dir / "workbench.html"
+        path = write_workbench_html(store, dest, sources=source, domain=domain)
+        if as_json:
+            typer.echo(json.dumps(workbench_metadata(path)))
+        else:
+            typer.echo(f"Wrote offline workbench to {path}")
+
+
 def _proposal_summary(prop: Proposal) -> str:
     line = (
         f"{prop.proposal_id} {prop.state} {prop.specialist} {prop.action} "
@@ -662,6 +619,59 @@ def approve(
     typer.echo(prop.model_dump_json(indent=2))
 
 
+@proposals_app.command("apply-decisions")
+def proposals_apply_decisions(
+    decisions_file: Annotated[Path, typer.Argument(help="Review JSON file or - for stdin.")],
+    store: Annotated[Path, typer.Option("--store")] = Path("."),
+    approver: Annotated[str, typer.Option("--approver")] = "human:owner",
+    record_utility: Annotated[bool, typer.Option("--record-utility/--no-record-utility")] = True,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Apply reviewer decisions in order and report each outcome independently."""
+    with _proposal_errors():
+        raw = json.loads(
+            sys.stdin.read() if decisions_file == Path("-") else decisions_file.read_bytes()
+        )
+        batch = ProposalDecisionBatch.model_validate(
+            {"decisions": raw} if isinstance(raw, list) else raw
+        )
+        gardener = GardenerRuntime(store)
+        report = ProposalDecisionReport(store_root=str(gardener.root))
+        for item in batch.decisions:
+            pid = item.proposal_id
+            result = ProposalDecisionResult(proposal_id=pid, decision=item.decision, ok=False)
+            try:
+                if item.decision == "validate":
+                    prop = gardener.validate_proposal(pid)
+                    result.ok = prop.state == ProposalState.VALIDATED
+                    if not result.ok:
+                        result.error = prop.rejection_reason or f"Cannot validate {prop.state}"
+                elif item.decision == "approve":
+                    prop = gardener.approve_proposal(
+                        pid, approver=approver, record_utility=record_utility
+                    )
+                    result.ok = True
+                else:
+                    prop = gardener.reject_proposal(
+                        pid,
+                        reason=item.reason or "Rejected by reviewer",
+                        record_utility=record_utility,
+                    )
+                    result.ok = True
+                result.state = prop.state.value
+            except (WriteQuarantineError, ValueError, FileNotFoundError, yaml.YAMLError) as exc:
+                result.error = str(exc)
+            report.results.append(result)
+        report.applied = sum(r.ok for r in report.results)
+        report.failed = len(report.results) - report.applied
+    if as_json:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        for result in report.results:
+            typer.echo(f"{result.proposal_id} {result.decision}  {result.error or result.state}")
+        typer.echo(f"Applied={report.applied} failed={report.failed}")
+
+
 def _curator_options(
     store: Path,
     *,
@@ -698,6 +708,8 @@ def curate_config(
     provider: Annotated[CuratorProvider | None, typer.Option("--provider")] = None,
     model: Annotated[str | None, typer.Option("--model")] = None,
     source: Annotated[list[Path] | None, typer.Option("--source")] = None,
+    no_sources: Annotated[bool, typer.Option("--no-sources", help="Clear saved sources.")] = False,
+    domain: Annotated[str | None, typer.Option("--domain")] = None,
     cmd: Annotated[str | None, typer.Option("--cmd", help="Command with quoted arguments.")] = None,
     max_items: Annotated[int | None, typer.Option("--max-items", min=1, max=100)] = None,
     hygiene: Annotated[bool | None, typer.Option("--hygiene/--no-hygiene")] = None,
@@ -710,11 +722,14 @@ def curate_config(
 ) -> None:
     """Show curator settings or save the specified overrides in this store."""
     with _proposal_errors():
+        if no_sources and source:
+            raise ValueError("Choose either --source or --no-sources")
         config = _curator_options(
             store,
             provider=provider,
             model=model,
             source=source,
+            domain=domain,
             cmd=cmd,
             max_items=max_items,
             include_hygiene=hygiene,
@@ -722,8 +737,10 @@ def curate_config(
             include_gaps=gaps,
             enforce_budget=enforce_budget,
         )
+        if no_sources:
+            config.sources = []
         options = (provider, model, cmd, max_items, hygiene, evidence, gaps, enforce_budget)
-        if source or any(value is not None for value in options):
+        if no_sources or source or domain is not None or any(v is not None for v in options):
             save_curator_config(store, config)
     if as_json:
         typer.echo(config.model_dump_json(indent=2))

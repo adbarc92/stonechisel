@@ -393,6 +393,39 @@ class Proposal(BaseModel):
     rejection_reason: str | None = None
 
 
+class ProposalDecisionItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    proposal_id: str
+    decision: Literal["approve", "reject", "validate"]
+    reason: str | None = None
+
+
+class ProposalDecisionBatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decisions: list[ProposalDecisionItem] = Field(default_factory=list)
+
+
+class ProposalDecisionResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    proposal_id: str
+    decision: Literal["approve", "reject", "validate"]
+    ok: bool
+    state: str | None = None
+    error: str | None = None
+
+
+class ProposalDecisionReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    store_root: str
+    applied: int = 0
+    failed: int = 0
+    results: list[ProposalDecisionResult] = Field(default_factory=list)
+
+
 class UtilityRecord(BaseModel):
     """Accountable economic telemetry for one Gardener specialist."""
 

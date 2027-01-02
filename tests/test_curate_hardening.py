@@ -137,3 +137,41 @@ def test_curate_run_output_file_dedup_cursor_advance_and_skipped_fingerprints(
     )
     parsed = parse_curate_batch(prose)
     assert parsed.skipped_fingerprints == ["abc"]
+
+
+def test_curate_persists_acknowledged_hygiene_skips_until_doc_changes(tmp_path: Path) -> None:
+    from stonechisel.gardener import apply_curate_batch
+    from stonechisel.models import Compartment, CurateBatch, OKFMetadata
+    from stonechisel.store import write_okf_document
+
+    store = tmp_path / "store"
+    init_store(store, in_place=False)
+    doc = store / "pages" / "map.md"
+    write_okf_document(
+        doc,
+        OKFMetadata(id="map-1", title="Map", compartment=Compartment.WORK),
+        "# Map\n\nSee [external](../other-repo/README.md).\n",
+    )
+
+    pkt1 = build_curate_packet(store, sources=[], domain="work", max_items=5)
+    assert len(pkt1.items) == 1
+    fp = pkt1.items[0].candidate.fingerprint
+    assert pkt1.items[0].candidate.kind == "broken-ref"
+
+    # Intelligent curator acknowledges this cross-repo link needs no edit
+    apply_curate_batch(store, CurateBatch(skipped_fingerprints=[fp]), packet=pkt1)
+
+    # Next packet MUST skip the acknowledged hygiene fingerprint
+    pkt2 = build_curate_packet(store, sources=[], domain="work", max_items=5)
+    assert pkt2.items == []
+
+    # Editing the document changes its revision_sha256 -> fingerprint changes -> re-enters queue!
+    write_okf_document(
+        doc,
+        OKFMetadata(id="map-1", title="Map", compartment=Compartment.WORK),
+        "# Map\n\nSee [external](../other-repo/README.md) and [also](../third/README.md).\n",
+    )
+    pkt3 = build_curate_packet(store, sources=[], domain="work", max_items=5)
+    assert len(pkt3.items) == 1
+    assert pkt3.items[0].candidate.fingerprint != fp
+

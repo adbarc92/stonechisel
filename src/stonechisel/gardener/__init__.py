@@ -38,7 +38,9 @@ else:
         return PureWindowsPath(part).is_reserved()
 
 
-__all__ = ["GardenerRuntime", "SpecialistBudgetExceededError", "WriteQuarantineError"]
+__all__ = [
+    "GardenerRuntime", "SpecialistBudgetExceededError", "WriteQuarantineError", "seek_context"
+]
 
 _HISTORY = TypeAdapter(list[UtilityRecord])
 _HISTORY_LOCK = Lock()
@@ -172,6 +174,7 @@ class GardenerRuntime:
         title: str,
         content: str,
         evidence_roots: list[str],
+        compartment: Compartment | None = None,
         derivation_depth: int = 1,
         enforce_budget: bool = False,
     ) -> Proposal:
@@ -189,6 +192,7 @@ class GardenerRuntime:
             evidence_roots=list(dict.fromkeys(evidence_roots)),
             derivation_depth=derivation_depth,
             prior_trust=prior.trust if prior else None,
+            compartment=compartment if prior is None else None,
             resulting_trust=_resulting_trust(action),
         )
         return self._save(prop)
@@ -224,7 +228,9 @@ class GardenerRuntime:
         if reason := self._rejection_reason(prop):
             raise ValueError(reason)
         target = self._target(prop.target_relpath)
-        metadata = self._metadata(target) or OKFMetadata(id=uuid4().hex)
+        metadata = self._metadata(target) or OKFMetadata(
+            id=uuid4().hex, compartment=prop.compartment or Compartment.UNCLASSIFIED
+        )
         metadata.title = prop.title
         metadata.trust = prop.resulting_trust
         metadata.sources = prop.evidence_roots
@@ -252,3 +258,7 @@ class GardenerRuntime:
 
     def has_budget(self, specialist: SpecialistRole) -> bool:
         return fsum(r.net_utility for r in self._history() if r.specialist == specialist) >= 0
+
+
+# Discovery uses the runtime above, as does the onboarding source walker.
+from ._seek import seek_context  # noqa: E402

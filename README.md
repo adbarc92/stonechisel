@@ -202,6 +202,34 @@ Inspect the results with `stonechisel proposals list --state rejected`. All four
 
 ---
 
+## Active Context Seeking
+
+Run `stonechisel seek` to preview changed source notes, uncited evidence, stale documents,
+broken references and code drift. Each `--source` can be a file or directory outside the
+store. Neither path may contain the other. The preview writes nothing.
+
+```bash
+stonechisel route "checkpoint durability" --store ./soil --record-gaps
+stonechisel seek --store ./soil --source ../notes --source ../specs --json
+stonechisel seek --store ./soil --source ../notes --source ../specs --apply --validate
+stonechisel proposals list --store ./soil
+```
+
+`--apply` archives source bytes under `evidence/seek/` and stages proposals for review.
+`--validate` checks those proposals without approving them. Sources stay read-only.
+Use `--compartment` to choose the domain for new documents (default `work`).
+The local `seek-state.json` cursor skips unchanged files. Work blocked by
+`--max-proposals` (default 20) or `--enforce-budget` remains eligible next time.
+Use `--today YYYY-MM-DD` for a reproducible check, or disable individual checks with
+`--no-hygiene`, `--no-evidence` and `--no-gaps`.
+
+Query logging is off by default. With `--record-gaps`, `route` and `mcp` save unanswered
+query text, domain, count and last-seen time in the store's disposable
+`.local/query-gaps.json`. The seek report lists these questions across domains, most
+frequent first. They are advisory only and never become proposals.
+
+---
+
 ## CLI Reference
 
 | Command | Purpose |
@@ -214,6 +242,7 @@ Inspect the results with `stonechisel proposals list --state rejected`. All four
 | `stonechisel route <query>` | Progressive Clarity L0 flat map + L1 opaque handles (`UNIT-*`) + out-of-band mandatory invariants |
 | `stonechisel pull <handles...>` | L2 surgical slice or L3 full document resolution under strict JSON byte caps |
 | `stonechisel tend <target>` | Stage a quarantined Gardener proposal under `proposals/` (never mutates approved docs) |
+| `stonechisel seek [--source PATH] [--apply] [--validate]` | Preview changes, hygiene findings, uncited evidence and query gaps, or stage proposals for review |
 | `stonechisel proposals list [--state STATE]` | List proposals in creation order, optionally filtered by state |
 | `stonechisel proposals show <id>` | Inspect the full edit, trust change, evidence, and any rejection reason |
 | `stonechisel proposals validate <id>` or `--all` | Check one proposal or every quarantined proposal without promotion |

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import shlex
+import subprocess
+import sys
 import tempfile
 import tomllib
 from collections import Counter
@@ -31,15 +34,28 @@ from stonechisel.commons import (
     verify_pack_offline,
 )
 from stonechisel.gardener import (
+    CURATOR_PRESETS,
     GardenerRuntime,
     SpecialistBudgetExceededError,
     WriteQuarantineError,
+    _atomic_destination,
+    apply_curate_batch,
+    build_curate_packet,
+    load_curator_config,
+    run_curator_command,
+    save_curator_config,
     seek_context,
+    summarize_utility,
 )
+from stonechisel.gardener._curate import parse_curate_batch
 from stonechisel.mcp import run_mcp_stdio
 from stonechisel.models import (
     CalibrationTrial,
     Compartment,
+    CurateApplyReport,
+    CuratePacket,
+    CuratorConfig,
+    CuratorProvider,
     OKFMetadata,
     OnboardSourceKind,
     Proposal,
@@ -52,6 +68,7 @@ from stonechisel.models import (
 from stonechisel.onboard import apply_onboard, ingest_path, plan_onboard
 from stonechisel.privacy import compute_qid_risk, load_qid_ledger
 from stonechisel.store import (
+    CANONICAL_DIRS,
     init_store,
     load_all_objects_resilient,
     resolve_layout,
@@ -71,6 +88,10 @@ keys_app = typer.Typer(help="Manage Ed25519 publisher keypairs.")
 app.add_typer(keys_app, name="keys")
 proposals_app = typer.Typer(help="Inspect, validate, and reject quarantined Gardener proposals.")
 app.add_typer(proposals_app, name="proposals")
+curate_app = typer.Typer(
+    help="Context-enriched overnight curator packet, apply, run, config, and utility."
+)
+app.add_typer(curate_app, name="curate")
 
 _TRIALS_ADAPTER = TypeAdapter(list[CalibrationTrial])
 _QID_CATEGORIES: frozenset[str] = frozenset(
@@ -511,7 +532,7 @@ def tend(
 def _proposal_errors() -> Iterator[None]:
     try:
         yield
-    except (WriteQuarantineError, ValueError, FileNotFoundError) as exc:
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
@@ -613,11 +634,14 @@ def proposals_reject(
         "Rejected by reviewer"
     ),
     store: Annotated[Path, typer.Option("--store", help="Store root.")] = Path("."),
+    record_utility: Annotated[bool, typer.Option("--record-utility/--no-record-utility")] = True,
     as_json: Annotated[bool, typer.Option("--json", help="Emit the proposal as JSON.")] = False,
 ) -> None:
     """Record a reviewer's rejection without changing the target document."""
     with _proposal_errors():
-        prop = GardenerRuntime(store).reject_proposal(proposal_id, reason=reason)
+        prop = GardenerRuntime(store).reject_proposal(
+            proposal_id, reason=reason, record_utility=record_utility
+        )
     typer.echo(prop.model_dump_json(indent=2) if as_json else _proposal_summary(prop))
 
 
@@ -628,11 +652,255 @@ def approve(
     approver: Annotated[
         str, typer.Option("--approver", help="Human approver identity.")
     ] = "human:owner",
+    record_utility: Annotated[bool, typer.Option("--record-utility/--no-record-utility")] = True,
 ) -> None:
     """Explicitly promote a validated Gardener proposal (trust automatically downgraded)."""
     with _proposal_errors():
-        prop = GardenerRuntime(store).approve_proposal(proposal_id, approver=approver)
+        prop = GardenerRuntime(store).approve_proposal(
+            proposal_id, approver=approver, record_utility=record_utility
+        )
     typer.echo(prop.model_dump_json(indent=2))
+
+
+def _curator_options(
+    store: Path,
+    *,
+    provider: CuratorProvider | None = None,
+    model: str | None = None,
+    cmd: str | None = None,
+    source: list[Path] | None = None,
+    **overrides: bool | int | str | None,
+) -> CuratorConfig:
+    values = load_curator_config(store).model_dump()
+    if provider is not None:
+        if provider != values["provider"]:
+            values["model"] = CURATOR_PRESETS[provider]["default_model"]
+            values["command"] = []
+        values["provider"] = provider
+    if model is not None:
+        values["model"] = model
+    if cmd is not None:
+        lexer = shlex.shlex(cmd, posix=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        if sys.platform == "win32":
+            lexer.escape = ""
+        values["command"] = list(lexer)
+    if source:
+        values["sources"] = [str(path.absolute()) for path in source]
+    values.update({key: value for key, value in overrides.items() if value is not None})
+    return CuratorConfig.model_validate(values)
+
+
+@curate_app.command("config")
+def curate_config(
+    store: Annotated[Path, typer.Option("--store")] = Path("."),
+    provider: Annotated[CuratorProvider | None, typer.Option("--provider")] = None,
+    model: Annotated[str | None, typer.Option("--model")] = None,
+    source: Annotated[list[Path] | None, typer.Option("--source")] = None,
+    cmd: Annotated[str | None, typer.Option("--cmd", help="Command with quoted arguments.")] = None,
+    max_items: Annotated[int | None, typer.Option("--max-items", min=1, max=100)] = None,
+    hygiene: Annotated[bool | None, typer.Option("--hygiene/--no-hygiene")] = None,
+    evidence: Annotated[bool | None, typer.Option("--evidence/--no-evidence")] = None,
+    gaps: Annotated[bool | None, typer.Option("--gaps/--no-gaps")] = None,
+    enforce_budget: Annotated[
+        bool | None, typer.Option("--enforce-budget/--no-enforce-budget")
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Show curator settings or save the specified overrides in this store."""
+    with _proposal_errors():
+        config = _curator_options(
+            store,
+            provider=provider,
+            model=model,
+            source=source,
+            cmd=cmd,
+            max_items=max_items,
+            include_hygiene=hygiene,
+            include_evidence=evidence,
+            include_gaps=gaps,
+            enforce_budget=enforce_budget,
+        )
+        options = (provider, model, cmd, max_items, hygiene, evidence, gaps, enforce_budget)
+        if source or any(value is not None for value in options):
+            save_curator_config(store, config)
+    if as_json:
+        typer.echo(config.model_dump_json(indent=2))
+    else:
+        for key, value in config.model_dump().items():
+            typer.echo(f"{key} = {json.dumps(value, ensure_ascii=False)}")
+
+
+def _configured_packet(
+    store: Path,
+    config: CuratorConfig,
+    *,
+    stage_evidence: bool,
+    related_per_item: int = 3,
+    today: str | None = None,
+) -> CuratePacket:
+    return build_curate_packet(
+        store,
+        sources=[Path(s) for s in config.sources],
+        domain=config.domain,
+        include_hygiene=config.include_hygiene,
+        include_evidence=config.include_evidence,
+        include_gaps=config.include_gaps,
+        max_items=config.max_items,
+        max_context_bytes=config.max_context_bytes,
+        related_per_item=related_per_item,
+        stage_evidence=stage_evidence,
+        today=today,
+    )
+
+
+def _check_packet_output(out: Path, store: Path, sources: list[str]) -> None:
+    dest = out.resolve()
+    root = store.resolve()
+    if out.is_symlink() or out.is_junction() or any(
+        dest.is_relative_to(Path(source).resolve()) for source in sources
+    ):
+        raise ValueError("Packet output must be unlinked and outside read-only sources")
+    if dest.is_relative_to(root):
+        relative = dest.relative_to(root)
+        protected = (*CANONICAL_DIRS, ".stonechisel", ".stonechisel.toml")
+        if not relative.parts or relative.parts[0].casefold() in protected or (
+            dest.exists() and dest.suffix.casefold() == ".md"
+        ):
+            raise ValueError("Packet output would overwrite protected store content")
+
+
+@curate_app.command("packet")
+def curate_packet(
+    store: Annotated[Path, typer.Option("--store")] = Path("."),
+    source: Annotated[list[Path] | None, typer.Option("--source")] = None,
+    domain: Annotated[str | None, typer.Option("--domain", help="Default work.")] = None,
+    max_items: Annotated[int | None, typer.Option("--max-items", min=1, max=100)] = None,
+    max_context_bytes: Annotated[int | None, typer.Option("--max-context-bytes", min=1024)] = None,
+    related_per_item: Annotated[int, typer.Option("--related-per-item", min=0)] = 3,
+    stage_evidence: Annotated[bool, typer.Option("--stage-evidence")] = False,
+    today: Annotated[str | None, typer.Option("--today", help="Check date (YYYY-MM-DD).")] = None,
+    out: Annotated[Path | None, typer.Option("--out")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Prepare a JSON work packet with mandatory policies and related context."""
+    with _proposal_errors():
+        config = _curator_options(
+            store,
+            source=source,
+            domain=domain,
+            max_items=max_items,
+            max_context_bytes=max_context_bytes,
+        )
+        if out is not None:
+            _check_packet_output(out, store, config.sources)
+        packet = _configured_packet(
+            store,
+            config,
+            stage_evidence=stage_evidence,
+            related_per_item=related_per_item,
+            today=today,
+        )
+        rendered = packet.model_dump_json(indent=2)
+        if out is not None:
+            with _atomic_destination(out) as temp:
+                temp.write_text(rendered, encoding="utf-8")
+        if as_json or out is None:
+            typer.echo(rendered)
+        else:
+            typer.echo(f"Wrote {len(packet.items)} items to {out}")
+
+
+def _print_curate_report(report: CurateApplyReport, as_json: bool) -> None:
+    if as_json:
+        typer.echo(report.model_dump_json(indent=2))
+        return
+    typer.echo(
+        f"Submitted={report.submitted_count} staged={len(report.staged_proposals)} "
+        f"validated={len(report.validated_proposals)} rejected={len(report.rejected_proposals)} "
+        f"blocked={len(report.blocked_submissions)}"
+    )
+    for pid in report.staged_proposals:
+        typer.echo(pid)
+    for blocked in report.blocked_submissions:
+        typer.echo(f"Blocked {blocked.target_relpath}: {blocked.reason}")
+
+
+@curate_app.command("apply")
+def curate_apply(
+    input_file: Annotated[Path | None, typer.Argument(help="Batch file or - for stdin.")] = None,
+    store: Annotated[Path, typer.Option("--store")] = Path("."),
+    validate: Annotated[bool, typer.Option("--validate/--no-validate")] = True,
+    enforce_budget: Annotated[bool, typer.Option("--enforce-budget")] = False,
+    compartment: Annotated[Compartment, typer.Option("--compartment")] = Compartment.WORK,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Stage a batch for review without promoting any proposals."""
+    with _proposal_errors():
+        text = (
+            sys.stdin.read()
+            if input_file is None or input_file == Path("-")
+            else input_file.read_text(encoding="utf-8-sig")
+        )
+        report = apply_curate_batch(
+            store,
+            parse_curate_batch(text),
+            validate=validate,
+            enforce_budget=enforce_budget,
+            compartment=compartment,
+        )
+    _print_curate_report(report, as_json)
+
+
+@curate_app.command("run")
+def curate_run(
+    store: Annotated[Path, typer.Option("--store")] = Path("."),
+    source: Annotated[list[Path] | None, typer.Option("--source")] = None,
+    provider: Annotated[CuratorProvider | None, typer.Option("--provider")] = None,
+    model: Annotated[str | None, typer.Option("--model")] = None,
+    cmd: Annotated[str | None, typer.Option("--cmd")] = None,
+    stage_evidence: Annotated[bool, typer.Option("--stage-evidence")] = False,
+    validate: Annotated[bool, typer.Option("--validate/--no-validate")] = True,
+    enforce_budget: Annotated[bool, typer.Option("--enforce-budget")] = False,
+    timeout: Annotated[int, typer.Option("--timeout", min=1)] = 300,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Send a packet to a trusted curator command and quarantine its response."""
+    with _proposal_errors():
+        config = _curator_options(store, provider=provider, model=model, cmd=cmd, source=source)
+        template = config.command or CURATOR_PRESETS[config.provider]["command_template"]
+        if not template:
+            raise ValueError("Provide --cmd for the custom provider")
+        command = [arg.replace("{model}", config.model) for arg in template]
+        packet = _configured_packet(store, config, stage_evidence=stage_evidence)
+        report = run_curator_command(
+            store,
+            packet,
+            command=command,
+            timeout_sec=timeout,
+            validate=validate,
+            enforce_budget=enforce_budget or config.enforce_budget,
+        )
+    _print_curate_report(report, as_json)
+
+
+@curate_app.command("utility")
+def curate_utility(
+    store: Annotated[Path, typer.Option("--store")] = Path("."),
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Summarize review events, net utility and remaining specialist budgets."""
+    with _proposal_errors():
+        summaries = summarize_utility(store)
+    if as_json:
+        typer.echo(json.dumps([row.model_dump(mode="json") for row in summaries], indent=2))
+    else:
+        for row in summaries:
+            typer.echo(
+                f"{row.specialist}  events={row.events}  net_utility={row.net_utility:.2f}  "
+                f"has_budget={row.has_budget}"
+            )
 
 
 @keys_app.command("generate")

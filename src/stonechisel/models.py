@@ -272,6 +272,106 @@ class SeekReport(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+CuratorProvider = Literal["codex", "claude", "gemini", "ollama", "custom"]
+
+
+class CuratorConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: CuratorProvider = "codex"
+    model: str = "gpt-6.3-astra"
+    command: list[str] = Field(default_factory=list)
+    domain: str = "work"
+    sources: list[str] = Field(default_factory=list)
+    include_hygiene: bool = True
+    include_evidence: bool = True
+    include_gaps: bool = True
+    max_items: int = Field(default=10, ge=1, le=100)
+    max_context_bytes: int = Field(default=16384, ge=1024)
+    enforce_budget: bool = False
+
+
+class RelatedContextItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    handle: str
+    title: str
+    excerpt: str
+    trust: TrustState
+    sources: list[str] = Field(default_factory=list)
+
+
+class CurateWorkItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    candidate: SeekCandidate
+    current_target_excerpt: str | None = None
+    source_excerpt: str = ""
+    untrusted_evidence: bool = True
+    related_context: list[RelatedContextItem] = Field(default_factory=list)
+
+
+class CuratePacket(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: str = "stonechisel.curate.packet.v1"
+    store_root: str
+    domain: str
+    created_at: str
+    mandatory_invariants: list[InvariantEntry] = Field(default_factory=list)
+    items: list[CurateWorkItem] = Field(default_factory=list)
+    curator_instructions: str
+    submission_schema: dict[str, Any]
+    warnings: list[str] = Field(default_factory=list)
+
+
+class CurateSubmission(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    specialist: SpecialistRole = SpecialistRole.GROW
+    target_relpath: str
+    action: Literal["create", "update", "deprecate", "dispute", "harvest"] = "update"
+    title: str
+    content: str
+    evidence_roots: list[str] = Field(default_factory=list)
+    compartment: Compartment | None = None
+    derivation_depth: int = Field(default=1, ge=1, le=4)
+
+
+class CurateBatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    submissions: list[CurateSubmission] = Field(default_factory=list)
+
+
+class BlockedSubmission(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_relpath: str
+    title: str
+    reason: str
+
+
+class CurateApplyReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    store_root: str
+    submitted_count: int = 0
+    staged_proposals: list[str] = Field(default_factory=list)
+    validated_proposals: list[str] = Field(default_factory=list)
+    rejected_proposals: list[str] = Field(default_factory=list)
+    blocked_submissions: list[BlockedSubmission] = Field(default_factory=list)
+
+
+class SpecialistUtilitySummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    specialist: SpecialistRole
+    events: int = 0
+    net_utility: float = 0.0
+    has_budget: bool = True
+
+
 class Proposal(BaseModel):
     """Quarantined Gardener Swarm change proposal."""
 

@@ -39,7 +39,17 @@ else:
 
 
 __all__ = [
-    "GardenerRuntime", "SpecialistBudgetExceededError", "WriteQuarantineError", "seek_context"
+    "CURATOR_PRESETS",
+    "GardenerRuntime",
+    "SpecialistBudgetExceededError",
+    "WriteQuarantineError",
+    "apply_curate_batch",
+    "build_curate_packet",
+    "load_curator_config",
+    "run_curator_command",
+    "save_curator_config",
+    "seek_context",
+    "summarize_utility",
 ]
 
 _HISTORY = TypeAdapter(list[UtilityRecord])
@@ -156,14 +166,21 @@ class GardenerRuntime:
         return self._load(proposal_id)
 
     def reject_proposal(
-        self, proposal_id: str, *, reason: str = "Rejected by reviewer"
+        self,
+        proposal_id: str,
+        *,
+        reason: str = "Rejected by reviewer",
+        record_utility: bool = False,
     ) -> Proposal:
         prop = self._load(proposal_id)
         if prop.state == ProposalState.APPROVED:
             raise ValueError("Cannot reject an already approved proposal")
         prop.state = ProposalState.REJECTED
         prop.rejection_reason = reason.strip() or "Rejected by reviewer"
-        return self._save(prop)
+        self._save(prop)
+        if record_utility:
+            self.record_utility(UtilityRecord(specialist=prop.specialist, cost_review=1.0))
+        return prop
 
     def propose(
         self,
@@ -221,7 +238,9 @@ class GardenerRuntime:
         prop.state = ProposalState.REJECTED if prop.rejection_reason else ProposalState.VALIDATED
         return self._save(prop)
 
-    def approve_proposal(self, proposal_id: str, *, approver: str) -> Proposal:
+    def approve_proposal(
+        self, proposal_id: str, *, approver: str, record_utility: bool = False
+    ) -> Proposal:
         prop = self._load(proposal_id)
         if prop.state != ProposalState.VALIDATED:
             raise ValueError("Approval requires a validated proposal")
@@ -238,7 +257,14 @@ class GardenerRuntime:
         with _atomic_destination(target) as temp:
             write_okf_document(temp, metadata, prop.content)
         prop.state = ProposalState.APPROVED
-        return self._save(prop)
+        self._save(prop)
+        if record_utility:
+            self.record_utility(
+                UtilityRecord(
+                    specialist=prop.specialist, value_better_outcomes=1.0, cost_review=0.2
+                )
+            )
+        return prop
 
     def _history(self) -> list[UtilityRecord]:
         path = self._checked_path(_UTILITY_PATH)
@@ -261,4 +287,13 @@ class GardenerRuntime:
 
 
 # Discovery uses the runtime above, as does the onboarding source walker.
+from ._curate import (  # noqa: E402
+    CURATOR_PRESETS,
+    apply_curate_batch,
+    build_curate_packet,
+    load_curator_config,
+    run_curator_command,
+    save_curator_config,
+    summarize_utility,
+)
 from ._seek import seek_context  # noqa: E402

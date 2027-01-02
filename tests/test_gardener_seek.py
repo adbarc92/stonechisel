@@ -119,7 +119,9 @@ def test_seek_hygiene_unreferenced_evidence_and_budget_enforcement(tmp_path: Pat
 
     # Create a real Python file whose symbol drifted
     (store / "src").mkdir()
-    (store / "src" / "engine.py").write_text("def new_name() -> None:\n    pass\n", encoding="utf-8")
+    (store / "src" / "engine.py").write_text(
+        "def new_name() -> None:\n    pass\n", encoding="utf-8"
+    )
 
     # Seed a stale doc and a code-drifted doc
     write_okf_document(

@@ -6,18 +6,72 @@ import hashlib
 import re
 import stat
 from collections import defaultdict
+from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Lock
 from typing import Literal
+
+from pydantic import TypeAdapter, ValidationError
 
 from stonechisel.models import (
     Compartment,
     HandleEntry,
     InvariantEntry,
     PullResponse,
+    QueryGapRecord,
     ResolvedItem,
     RouteResponse,
 )
-from stonechisel.store import DomainIndexManager, SearchHit, parse_okf_document
+from stonechisel.store import DomainIndexManager, SearchHit, parse_okf_document, resolve_layout
+
+_GAPS = TypeAdapter(list[QueryGapRecord])
+_GAP_LOCK = Lock()
+
+
+def _gap_path(root: Path) -> Path | None:
+    if root.is_symlink() or root.is_junction():
+        return None
+    layout = resolve_layout(root)
+    path = layout.local_dir / "query-gaps.json"
+    for part in (layout.local_dir.parent, layout.local_dir, path):
+        if part.is_symlink() or part.is_junction():
+            return None
+    return path if not path.exists() or path.is_file() else None
+
+
+def load_query_gaps(root: Path) -> list[QueryGapRecord]:
+    """Rank unanswered questions by demand, tolerating a missing or corrupt cache."""
+    path = _gap_path(root)
+    if path is None:
+        return []
+    try:
+        records = _GAPS.validate_json(path.read_bytes())
+    except (FileNotFoundError, ValidationError):
+        return []
+    return sorted(records, key=lambda r: (-r.miss_count, r.query.casefold()))
+
+
+def record_query_gap(root: Path, *, query: str, domain: str) -> None:
+    query = " ".join(query.split())
+    path = _gap_path(root)
+    if path is None or not query:
+        return
+    with _GAP_LOCK:
+        records = load_query_gaps(root)
+        now = datetime.now(UTC).isoformat()
+        for record in records:
+            if record.domain == domain and record.query.casefold() == query.casefold():
+                record.miss_count += 1
+                record.last_seen = now
+                break
+        else:
+            records.append(QueryGapRecord(query=query, domain=domain, last_seen=now))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=path.parent) as staging:
+            temp = Path(staging) / path.name
+            temp.write_bytes(_GAPS.dump_json(records, indent=2))
+            temp.replace(path)
 
 
 def _fits(response: RouteResponse | PullResponse, limit: int) -> bool:
@@ -70,7 +124,10 @@ def _append_item(response: PullResponse, item: ResolvedItem, limit: int) -> None
 class ProgressiveClarityEngine:
     """Index once per session and authorize each resolution in the bound domain."""
 
-    def __init__(self, root: Path, *, domain: str = "work", role: str = "worker") -> None:
+    def __init__(
+        self, root: Path, *, domain: str = "work", role: str = "worker", record_gaps: bool = False
+    ) -> None:
+        self._record_gaps = record_gaps and not (root.is_symlink() or root.is_junction())
         self._domain = domain
         self.role = role
         self._index = DomainIndexManager(root)
@@ -154,9 +211,8 @@ class ProgressiveClarityEngine:
             return RouteResponse(error="insufficient_budget")
 
         limit = min(max_results, self._count)
-        if limit <= 0:
-            return response
-        for hit in self._index.search(query, domain=self.domain, limit=limit):
+        hits = self._index.search(query, domain=self.domain, limit=limit) if limit > 0 else []
+        for hit in hits:
             if not self._current(hit, allow_cached=True):
                 continue
             title = " ".join(hit.title.split())[:96]
@@ -176,6 +232,8 @@ class ProgressiveClarityEngine:
             if not _fits(response, max_bytes):
                 response.topic_map.pop()
                 response.handles.pop()
+        if self._record_gaps and not response.handles and not response.error and query.strip():
+            record_query_gap(self._index.layout.root, query=query, domain=self.domain)
         return response
 
     def _current(self, hit: SearchHit, *, allow_cached: bool = False) -> bool:

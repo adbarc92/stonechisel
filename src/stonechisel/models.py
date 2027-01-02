@@ -224,6 +224,54 @@ class PullResponse(BaseModel):
     error: str | None = None
 
 
+SeekCandidateKind = Literal[
+    "source-new", "source-modified", "unreferenced-evidence", "stale-doc",
+    "code-drift", "broken-ref", "query-gap",
+]
+
+
+class QueryGapRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: str
+    domain: str
+    miss_count: int = 1
+    last_seen: str
+
+
+class SeekCandidate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: SeekCandidateKind
+    specialist: SpecialistRole
+    action: Literal["create", "update", "deprecate", "dispute", "harvest"]
+    source_ref: str
+    target_relpath: str | None = None
+    title: str
+    summary: str
+    fingerprint: str
+    evidence_roots: list[str] = Field(default_factory=list)
+    asi06_signals: list[str] = Field(default_factory=list)
+    proposal_id: str | None = None
+    skipped_reason: str | None = None
+
+
+class SeekReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    store_root: str
+    sources_scanned: list[str] = Field(default_factory=list)
+    dry_run: bool
+    source_mutated: bool = False
+    candidates: list[SeekCandidate] = Field(default_factory=list)
+    staged_proposals: list[str] = Field(default_factory=list)
+    validated_proposals: list[str] = Field(default_factory=list)
+    rejected_proposals: list[str] = Field(default_factory=list)
+    skipped_duplicates: int = 0
+    budget_blocked: int = 0
+    warnings: list[str] = Field(default_factory=list)
+
+
 class Proposal(BaseModel):
     """Quarantined Gardener Swarm change proposal."""
 
@@ -239,6 +287,7 @@ class Proposal(BaseModel):
     evidence_roots: list[str] = Field(default_factory=list)
     derivation_depth: int = 1
     prior_trust: TrustState | None = None
+    compartment: Compartment | None = None
     resulting_trust: TrustState = TrustState.MACHINE_CONFIRMED
     created_at: str = Field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
     rejection_reason: str | None = None

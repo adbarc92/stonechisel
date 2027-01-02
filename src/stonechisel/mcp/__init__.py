@@ -140,6 +140,7 @@ def run_mcp_stdio(
     *,
     role: str = "worker",
     domain: str = "work",
+    record_gaps: bool = False,
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
 ) -> None:
@@ -155,7 +156,9 @@ def run_mcp_stdio(
         # cannot leak a traceback and non-tool requests need no disk access.
         @cache
         def get_engine() -> ProgressiveClarityEngine:
-            engine = ProgressiveClarityEngine(root, role=role, domain=domain)
+            engine = ProgressiveClarityEngine(
+                root, role=role, domain=domain, record_gaps=record_gaps
+            )
             stack.callback(engine.close)
             return engine
 

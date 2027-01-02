@@ -34,6 +34,7 @@ from stonechisel.gardener import (
     GardenerRuntime,
     SpecialistBudgetExceededError,
     WriteQuarantineError,
+    seek_context,
 )
 from stonechisel.mcp import run_mcp_stdio
 from stonechisel.models import (
@@ -376,9 +377,10 @@ def route(
     domain: Annotated[str, typer.Option("--domain", help="Isolated visibility domain.")] = "work",
     scope: Annotated[str | None, typer.Option("--scope", help="Mandatory invariant scope.")] = None,
     max_bytes: Annotated[int, typer.Option("--max-bytes", help="Strict JSON byte cap.")] = 8192,
+    record_gaps: Annotated[bool, typer.Option("--record-gaps", help="Log misses locally.")] = False,
 ) -> None:
     """Progressive Clarity L0 topic map + L1 opaque handles with out-of-band invariants."""
-    engine = ProgressiveClarityEngine(store, domain=domain)
+    engine = ProgressiveClarityEngine(store, domain=domain, record_gaps=record_gaps)
     try:
         res = engine.route(query, scope=scope, max_bytes=max_bytes)
     finally:
@@ -408,6 +410,60 @@ def pull(
     typer.echo(res.model_dump_json(indent=2))
     if res.error:
         raise typer.Exit(code=1)
+
+
+@app.command()
+def seek(
+    store: Annotated[Path, typer.Option("--store", help="Store root.")] = Path("."),
+    source: Annotated[
+        list[Path] | None, typer.Option("--source", help="Read-only file or directory. Repeatable.")
+    ] = None,
+    compartment: Annotated[
+        Compartment, typer.Option("--compartment", help="Domain for new documents.")
+    ] = Compartment.WORK,
+    hygiene: Annotated[bool, typer.Option("--hygiene/--no-hygiene")] = True,
+    evidence: Annotated[bool, typer.Option("--evidence/--no-evidence")] = True,
+    gaps: Annotated[bool, typer.Option("--gaps/--no-gaps")] = True,
+    max_proposals: Annotated[int, typer.Option("--max-proposals", min=0)] = 20,
+    enforce_budget: Annotated[bool, typer.Option("--enforce-budget")] = False,
+    apply: Annotated[bool, typer.Option("--apply", help="Stage proposals for review.")] = False,
+    validate: Annotated[bool, typer.Option("--validate", help="Check staged proposals.")] = False,
+    today: Annotated[str | None, typer.Option("--today", help="Check date (YYYY-MM-DD).")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Discover changed sources, uncited evidence, document issues and query gaps."""
+    try:
+        report = seek_context(
+            store,
+            sources=source or [],
+            compartment=compartment,
+            include_hygiene=hygiene,
+            include_evidence=evidence,
+            include_gaps=gaps,
+            max_proposals=max_proposals,
+            enforce_budget=enforce_budget,
+            dry_run=not apply,
+            validate=validate,
+            today=today,
+        )
+    except (ValueError, WriteQuarantineError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    if as_json:
+        typer.echo(report.model_dump_json(indent=2))
+        return
+    typer.echo(
+        f"{'Applied' if apply else 'Dry run'}  candidates={len(report.candidates)} "
+        f"staged={len(report.staged_proposals)} validated={len(report.validated_proposals)} "
+        f"rejected={len(report.rejected_proposals)} duplicates={report.skipped_duplicates} "
+        f"budget_blocked={report.budget_blocked}"
+    )
+    for cand in report.candidates:
+        status = cand.skipped_reason or cand.proposal_id or ""
+        typer.echo(f"  {cand.kind}  {cand.target_relpath or cand.title}  {status}".rstrip())
+        typer.echo(f"    {cand.summary}")
+    for warning in report.warnings:
+        typer.echo(f"Warning: {warning}", err=True)
 
 
 @app.command()
@@ -799,9 +855,10 @@ def mcp(
         str, typer.Option("--role", help="MCP role (default: worker 2-tool).")
     ] = "worker",
     domain: Annotated[str, typer.Option("--domain", help="Isolated visibility domain.")] = "work",
+    record_gaps: Annotated[bool, typer.Option("--record-gaps", help="Log misses locally.")] = False,
 ) -> None:
     """Run the zero-dependency Progressive Clarity MCP server over stdio."""
-    run_mcp_stdio(store, role=role, domain=domain)
+    run_mcp_stdio(store, role=role, domain=domain, record_gaps=record_gaps)
 
 
 @app.command()

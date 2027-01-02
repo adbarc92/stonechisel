@@ -43,6 +43,7 @@ __all__ = ["GardenerRuntime", "SpecialistBudgetExceededError", "WriteQuarantineE
 _HISTORY = TypeAdapter(list[UtilityRecord])
 _HISTORY_LOCK = Lock()
 _UTILITY_PATH = ".local/gardener-utility.json"
+_PROPOSAL_ID = re.compile(r"[0-9a-f]{32}")
 
 
 def _resulting_trust(action: str) -> TrustState:
@@ -74,7 +75,7 @@ class GardenerRuntime:
         self.root = root.absolute()
         self.max_derivation_depth = max_derivation_depth
 
-    def _file(self, relpath: str) -> Path:
+    def _checked_path(self, relpath: str, *, directory: bool = False) -> Path:
         """Check every existing component, including dangling links and junctions."""
         path = self.root
         if path.is_symlink() or path.is_junction():
@@ -86,7 +87,7 @@ class GardenerRuntime:
                 info = path.lstat()
             except FileNotFoundError:
                 continue
-            expected = stat.S_ISREG if index == len(parts) - 1 else stat.S_ISDIR
+            expected = stat.S_ISDIR if directory or index < len(parts) - 1 else stat.S_ISREG
             if not expected(info.st_mode) or path.is_junction():
                 raise WriteQuarantineError(f"Unsafe store path: {relpath}")
         return path
@@ -102,7 +103,7 @@ class GardenerRuntime:
             or any(_reserved(part) for part in parts)
         ):
             raise WriteQuarantineError(f"Invalid specialist target: {relpath!r}")
-        return self._file(relpath)
+        return self._checked_path(relpath)
 
     def _metadata(self, path: Path) -> OKFMetadata | None:
         try:
@@ -118,9 +119,9 @@ class GardenerRuntime:
         return metadata
 
     def _proposal_path(self, proposal_id: str) -> Path:
-        if not re.fullmatch(r"[0-9a-f]{32}", proposal_id):
+        if not _PROPOSAL_ID.fullmatch(proposal_id):
             raise WriteQuarantineError("Invalid proposal ID")
-        return self._file(f"proposals/{proposal_id}.json")
+        return self._checked_path(f"proposals/{proposal_id}.json")
 
     def _save(self, prop: Proposal) -> Proposal:
         with _atomic_destination(self._proposal_path(prop.proposal_id)) as temp:
@@ -132,6 +133,35 @@ class GardenerRuntime:
         if prop.proposal_id != proposal_id or prop.resulting_trust != _resulting_trust(prop.action):
             raise ValueError("Invalid specialist proposal identity or trust")
         return prop
+
+    def list_proposals(self, *, state: ProposalState | None = None) -> list[Proposal]:
+        directory = self._checked_path("proposals", directory=True)
+        if not directory.exists():
+            return []
+
+        items = []
+        for path in directory.iterdir():
+            if path.suffix != ".json" or not _PROPOSAL_ID.fullmatch(path.stem):
+                continue
+            if not stat.S_ISREG(path.lstat().st_mode) or path.is_junction():
+                continue
+            prop = self._load(path.stem)
+            if state is None or prop.state == state:
+                items.append(prop)
+        return sorted(items, key=lambda prop: (prop.created_at, prop.proposal_id))
+
+    def get_proposal(self, proposal_id: str) -> Proposal:
+        return self._load(proposal_id)
+
+    def reject_proposal(
+        self, proposal_id: str, *, reason: str = "Rejected by reviewer"
+    ) -> Proposal:
+        prop = self._load(proposal_id)
+        if prop.state == ProposalState.APPROVED:
+            raise ValueError("Cannot reject an already approved proposal")
+        prop.state = ProposalState.REJECTED
+        prop.rejection_reason = reason.strip() or "Rejected by reviewer"
+        return self._save(prop)
 
     def propose(
         self,
@@ -205,7 +235,7 @@ class GardenerRuntime:
         return self._save(prop)
 
     def _history(self) -> list[UtilityRecord]:
-        path = self._file(_UTILITY_PATH)
+        path = self._checked_path(_UTILITY_PATH)
         try:
             return _HISTORY.validate_json(path.read_bytes())
         except FileNotFoundError:
@@ -217,7 +247,7 @@ class GardenerRuntime:
         with _HISTORY_LOCK:
             history = self._history()
             history.append(record)
-            with _atomic_destination(self._file(_UTILITY_PATH)) as temp:
+            with _atomic_destination(self._checked_path(_UTILITY_PATH)) as temp:
                 temp.write_bytes(_HISTORY.dump_json(history, indent=2))
 
     def has_budget(self, specialist: SpecialistRole) -> bool:

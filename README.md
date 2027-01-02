@@ -39,6 +39,16 @@ See [docs/SECURITY.md](docs/SECURITY.md) for the full threat model and explicit 
 
 ---
 
+## Installation
+
+Use [uv](https://docs.astral.sh/uv/) with Python 3.12 or newer. Choose one way to get started.
+
+```bash
+uv tool install stonechisel   # Install the CLI from the package index
+uv tool install -e .          # Or install an editable checkout from the repo root
+uvx stonechisel demo          # Or try the demo without a persistent installation
+```
+
 ## Quickstart
 
 ### 1. Run the 1-Second Offline Decisive Product Test
@@ -92,6 +102,106 @@ stonechisel mount ./forked@0.1.1 --store ./consumer-store
 
 ---
 
+## MCP Client Configuration
+
+For clients that use `mcpServers`, add this stdio entry to your client configuration. Replace
+`/absolute/path/to/store` with the absolute path to your initialized store. The client must be
+able to find the installed `stonechisel` command. Stone Chisel never mutates global agent configs.
+
+```json
+{
+  "mcpServers": {
+    "stonechisel": {
+      "command": "stonechisel",
+      "args": ["mcp", "--store", "/absolute/path/to/store", "--domain", "work", "--role", "worker"]
+    }
+  }
+}
+```
+
+This runs `stonechisel mcp --store <path> --domain work --role worker`. The worker exposes
+only `route` and `pull` and stays silent until the client sends a request.
+
+## OKF v0.3 Authoring & Policies
+
+Start a Markdown page such as `pages/checkpoints.md` with YAML frontmatter. Set
+`compartment` for visibility and `trust` for the review status. Use a store-relative
+path and a real symbol so `stonechisel check` can detect code drift and flag expired notes.
+
+```yaml
+---
+id: checkpoint-recovery
+title: Checkpoint recovery
+compartment: work
+trust: human-reviewed
+stale_after: "2028-01-31"
+code_anchors:
+  - path: src/checkpoints.py
+    symbol: Checkpoint.restore
+published: true
+tags: [systems]
+license: MIT
+---
+```
+
+Use `published: true` only on work pages cleared for export. The tag above makes this page
+eligible for `stonechisel stage systems-pack --tag systems`. Omit `published` to exclude it from packs.
+
+Put mandatory rules in `policies/*.md`. For example, save this as `policies/recovery.md`.
+The policy body accompanies `route` and `pull` requests in the work domain with
+`--scope recovery`, independent of search ranking. Use `mandatory_for: ["*"]` for every scope.
+
+```markdown
+---
+id: recovery-rule
+title: Recovery checks
+compartment: work
+mandatory_for: [recovery]
+---
+Verify the checkpoint checksum before restoring it.
+```
+
+## Context Curation Workflow
+
+From an initialized store, preview a separate inbox of notes first. Add `--apply` to
+archive evidence and stage proposals while leaving the source untouched.
+
+```bash
+stonechisel ingest ../inbox
+stonechisel ingest ../inbox --apply
+stonechisel proposals list --state quarantined
+```
+
+For a manual edit, `tend` validates immediately by default. Use `--no-validate` to review
+it first. This example assumes the inbox contained `runbook.md`.
+
+```bash
+stonechisel tend pages/recovery.md --action create --title "Recovery" \
+  --content "Verify the checksum before restore." \
+  --evidence evidence/ingested/runbook.md --no-validate
+stonechisel proposals list --state quarantined
+```
+
+Copy a listed ID into `id`. Inspect the target, trust change, evidence, and full Markdown
+before deciding whether to promote it. Only `approve` writes the target document.
+
+```bash
+id=REPLACE_WITH_PROPOSAL_ID
+stonechisel proposals show "$id"
+stonechisel proposals validate "$id"
+# After successful validation and human review
+stonechisel approve "$id"
+stonechisel check --strict
+```
+
+To decline an edit before approval, run `stonechisel proposals reject "$id" --reason "Superseded by the runbook"`.
+Single validation exits 1 on rejection. To process the whole quarantine, run
+`stonechisel proposals validate --all`. A completed batch exits 0 even with rejections.
+Inspect the results with `stonechisel proposals list --state rejected`. All four
+`proposals` commands accept `--store PATH` and `--json`.
+
+---
+
 ## CLI Reference
 
 | Command | Purpose |
@@ -104,6 +214,10 @@ stonechisel mount ./forked@0.1.1 --store ./consumer-store
 | `stonechisel route <query>` | Progressive Clarity L0 flat map + L1 opaque handles (`UNIT-*`) + out-of-band mandatory invariants |
 | `stonechisel pull <handles...>` | L2 surgical slice or L3 full document resolution under strict JSON byte caps |
 | `stonechisel tend <target>` | Stage a quarantined Gardener proposal under `proposals/` (never mutates approved docs) |
+| `stonechisel proposals list [--state STATE]` | List proposals in creation order, optionally filtered by state |
+| `stonechisel proposals show <id>` | Inspect the full edit, trust change, evidence, and any rejection reason |
+| `stonechisel proposals validate <id>` or `--all` | Check one proposal or every quarantined proposal without promotion |
+| `stonechisel proposals reject <id> [--reason TEXT]` | Reject an unapproved proposal and record the reviewer's reason |
 | `stonechisel approve <id>` | Explicitly promote a validated proposal with automatic trust downgrade |
 | `stonechisel keys generate\|show` | Create or inspect Ed25519 publisher keypairs |
 | `stonechisel stage / publish / fork` | SafePull export, cumulative QID accounting, signing, and ancestry-preserving forks |

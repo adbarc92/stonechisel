@@ -6,6 +6,8 @@ import json
 import tempfile
 import tomllib
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Literal, cast
 
@@ -39,6 +41,8 @@ from stonechisel.models import (
     Compartment,
     OKFMetadata,
     OnboardSourceKind,
+    Proposal,
+    ProposalState,
     QidAttribute,
     SpecialistRole,
     StoreStatusReport,
@@ -64,6 +68,8 @@ app = typer.Typer(
 )
 keys_app = typer.Typer(help="Manage Ed25519 publisher keypairs.")
 app.add_typer(keys_app, name="keys")
+proposals_app = typer.Typer(help="Inspect, validate, and reject quarantined Gardener proposals.")
+app.add_typer(proposals_app, name="proposals")
 
 _TRIALS_ADAPTER = TypeAdapter(list[CalibrationTrial])
 _QID_CATEGORIES: frozenset[str] = frozenset(
@@ -441,8 +447,122 @@ def tend(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(prop.model_dump_json(indent=2))
-    if prop.state.value == "rejected":
+    if prop.state == ProposalState.REJECTED:
         raise typer.Exit(code=1)
+
+
+@contextmanager
+def _proposal_errors() -> Iterator[None]:
+    try:
+        yield
+    except (WriteQuarantineError, ValueError, FileNotFoundError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+
+
+def _proposal_summary(prop: Proposal) -> str:
+    line = (
+        f"{prop.proposal_id} {prop.state} {prop.specialist} {prop.action} "
+        f"{prop.target_relpath} — {prop.title}"
+    )
+    if prop.rejection_reason:
+        line += f" ({prop.rejection_reason})"
+    return " ".join(line.splitlines())
+
+
+def _print_proposals(items: list[Proposal], *, as_json: bool) -> None:
+    if as_json:
+        typer.echo(json.dumps([p.model_dump(mode="json") for p in items], indent=2))
+    elif not items:
+        typer.echo("No proposals found.")
+    else:
+        for prop in items:
+            typer.echo(_proposal_summary(prop))
+
+
+@proposals_app.command("list")
+def proposals_list(
+    store: Annotated[Path, typer.Option("--store", help="Store root.")] = Path("."),
+    state: Annotated[ProposalState | None, typer.Option("--state", help="Filter by state.")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit a JSON array.")] = False,
+) -> None:
+    """List proposals in creation order."""
+    with _proposal_errors():
+        items = GardenerRuntime(store).list_proposals(state=state)
+    _print_proposals(items, as_json=as_json)
+
+
+@proposals_app.command("show")
+def proposals_show(
+    proposal_id: str,
+    store: Annotated[Path, typer.Option("--store", help="Store root.")] = Path("."),
+    as_json: Annotated[bool, typer.Option("--json", help="Emit the proposal as JSON.")] = False,
+) -> None:
+    """Inspect the proposed Markdown, provenance, and trust change."""
+    with _proposal_errors():
+        prop = GardenerRuntime(store).get_proposal(proposal_id)
+    if as_json:
+        typer.echo(prop.model_dump_json(indent=2))
+        return
+    typer.echo(f"ID: {prop.proposal_id}")
+    typer.echo(f"State: {prop.state}")
+    typer.echo(f"Specialist: {prop.specialist}")
+    typer.echo(f"Action: {prop.action}")
+    typer.echo(f"Target: {prop.target_relpath}")
+    typer.echo(f"Trust: {prop.prior_trust or 'none'} -> {prop.resulting_trust}")
+    typer.echo(f"Evidence roots: {', '.join(prop.evidence_roots) or 'none'}")
+    if prop.rejection_reason:
+        typer.echo(f"Rejection reason: {prop.rejection_reason}")
+    typer.echo(f"Title: {prop.title}\n")
+    typer.echo(prop.content)
+
+
+@proposals_app.command("validate")
+def proposals_validate(
+    proposal_id: Annotated[str | None, typer.Argument(help="Proposal ID to validate.")] = None,
+    validate_all: Annotated[bool, typer.Option("--all", help="Validate all quarantined.")] = False,
+    store: Annotated[Path, typer.Option("--store", help="Store root.")] = Path("."),
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON results.")] = False,
+) -> None:
+    """Run the quarantine checks on one proposal or all pending proposals."""
+    if (proposal_id is not None) == validate_all:
+        typer.echo("Error: Provide either a proposal ID or --all, but not both.", err=True)
+        raise typer.Exit(code=1)
+
+    gardener = GardenerRuntime(store)
+    if proposal_id is not None:
+        with _proposal_errors():
+            prop = gardener.validate_proposal(proposal_id)
+        typer.echo(prop.model_dump_json(indent=2) if as_json else _proposal_summary(prop))
+        if prop.state == ProposalState.REJECTED:
+            raise typer.Exit(code=1)
+        return
+
+    with _proposal_errors():
+        pending = gardener.list_proposals(state=ProposalState.QUARANTINED)
+        results = [gardener.validate_proposal(p.proposal_id) for p in pending]
+    _print_proposals(results, as_json=as_json)
+    if not as_json:
+        counts = Counter(p.state for p in results)
+        typer.echo(
+            f"Validated: {counts[ProposalState.VALIDATED]}  "
+            f"Rejected: {counts[ProposalState.REJECTED]}"
+        )
+
+
+@proposals_app.command("reject")
+def proposals_reject(
+    proposal_id: str,
+    reason: Annotated[str, typer.Option("--reason", help="Reviewer feedback.")] = (
+        "Rejected by reviewer"
+    ),
+    store: Annotated[Path, typer.Option("--store", help="Store root.")] = Path("."),
+    as_json: Annotated[bool, typer.Option("--json", help="Emit the proposal as JSON.")] = False,
+) -> None:
+    """Record a reviewer's rejection without changing the target document."""
+    with _proposal_errors():
+        prop = GardenerRuntime(store).reject_proposal(proposal_id, reason=reason)
+    typer.echo(prop.model_dump_json(indent=2) if as_json else _proposal_summary(prop))
 
 
 @app.command()
@@ -454,12 +574,8 @@ def approve(
     ] = "human:owner",
 ) -> None:
     """Explicitly promote a validated Gardener proposal (trust automatically downgraded)."""
-    gardener = GardenerRuntime(store)
-    try:
-        prop = gardener.approve_proposal(proposal_id, approver=approver)
-    except (WriteQuarantineError, ValueError, FileNotFoundError) as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from None
+    with _proposal_errors():
+        prop = GardenerRuntime(store).approve_proposal(proposal_id, approver=approver)
     typer.echo(prop.model_dump_json(indent=2))
 
 
